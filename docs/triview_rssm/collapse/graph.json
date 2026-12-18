@@ -1,0 +1,20 @@
+[
+  {
+    "seed": 0,
+    "eager_s": 4.048820673953742,
+    "graph_s": 9.044616734143347,
+    "loss": -1.763663649559021,
+    "loss_delta": 0.0,
+    "relative_gradient_error": 0.0,
+    "max_abs_gradient_error": 0.0
+  },
+  {
+    "seed": 1,
+    "eager_s": 4.00782832596451,
+    "graph_s": 0.4005682428833097,
+    "loss": -1.806528091430664,
+    "loss_delta": 0.0,
+    "relative_gradient_error": 0.0,
+    "max_abs_gradient_error": 0.0
+  }
+]

@@ -1,0 +1,31 @@
+{
+  "mode": "actor",
+  "device": "NVIDIA GeForce RTX 4090",
+  "batch": 1024,
+  "horizon": 32,
+  "window": 8,
+  "view_kl": 0.1,
+  "stumble_coef": 2.0,
+  "chunk_size": 5,
+  "first_includes_capture": true,
+  "results": [
+    {
+      "seed": 0,
+      "eager_s": 5.357373957987875,
+      "graph_s": 11.327701409114525,
+      "loss": -0.4692307114601135,
+      "loss_delta": 0.0,
+      "relative_gradient_error": 0.0,
+      "max_abs_gradient_error": 0.0
+    },
+    {
+      "seed": 1,
+      "eager_s": 4.002910753013566,
+      "graph_s": 0.5964110919740051,
+      "loss": -0.5182814002037048,
+      "loss_delta": 0.0,
+      "relative_gradient_error": 0.0,
+      "max_abs_gradient_error": 0.0
+    }
+  ]
+}

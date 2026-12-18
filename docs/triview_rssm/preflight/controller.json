@@ -1,0 +1,27 @@
+{
+  "threads": 2,
+  "source": "tv_plan36_1217/rank_0/model_549.pt",
+  "start_env": 0,
+  "reference": "zero",
+  "description": "CPU, real proprio, execution and depth, four sequential passes over 100 real samples",
+  "results": {
+    "native": {
+      "samples": 360,
+      "ms_p50_p95_p99": [
+        3.863609552383423,
+        4.158829212188721,
+        4.708212375640869
+      ],
+      "max_diff": 0.0
+    },
+    "pt2": {
+      "samples": 360,
+      "ms_p50_p95_p99": [
+        4.23387336730957,
+        4.524126052856445,
+        5.504444599151611
+      ],
+      "max_diff": 0.0
+    }
+  }
+}

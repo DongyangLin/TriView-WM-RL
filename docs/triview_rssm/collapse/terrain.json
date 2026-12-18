@@ -1,0 +1,104 @@
+{
+  "499": {
+    "flat": {
+      "count": 50000,
+      "terminal": 49,
+      "reward": 0.1139971630859375,
+      "level_normalized": 0.23128365234375,
+      "term_per_1k": 0.98
+    },
+    "pyramid_stairs": {
+      "count": 74400,
+      "terminal": 124,
+      "reward": 0.10757750152259744,
+      "level_normalized": 0.2062683367985551,
+      "term_per_1k": 1.6666666666666667
+    },
+    "inverse_pyramid_stairs": {
+      "count": 74400,
+      "terminal": 364,
+      "reward": 0.09673977431430611,
+      "level_normalized": 0.044499022781208,
+      "term_per_1k": 4.89247311827957
+    },
+    "rough_pyramid_slope": {
+      "count": 62000,
+      "terminal": 46,
+      "reward": 0.11513783707157257,
+      "level_normalized": 0.2564780115927419,
+      "term_per_1k": 0.7419354838709677
+    },
+    "discrete_obstacles": {
+      "count": 49600,
+      "terminal": 64,
+      "reward": 0.12184912404706401,
+      "level_normalized": 0.23673937397618447,
+      "term_per_1k": 1.2903225806451613
+    },
+    "rough": {
+      "count": 49600,
+      "terminal": 215,
+      "reward": 0.06345564811460433,
+      "level_normalized": 0.1862408447265625,
+      "term_per_1k": 4.334677419354839
+    },
+    "random_grid": {
+      "count": 49600,
+      "terminal": 160,
+      "reward": 0.10428396409557712,
+      "level_normalized": 0.18460044614730342,
+      "term_per_1k": 3.225806451612903
+    }
+  },
+  "2499": {
+    "flat": {
+      "count": 50000,
+      "terminal": 444,
+      "reward": 0.0838975244140625,
+      "level_normalized": 0.00480727310180664,
+      "term_per_1k": 8.88
+    },
+    "pyramid_stairs": {
+      "count": 74400,
+      "terminal": 680,
+      "reward": 0.0811422368531586,
+      "level_normalized": 0.0035728253600417928,
+      "term_per_1k": 9.13978494623656
+    },
+    "inverse_pyramid_stairs": {
+      "count": 74400,
+      "terminal": 661,
+      "reward": 0.08501274190923219,
+      "level_normalized": 0.0020552297817763463,
+      "term_per_1k": 8.884408602150538
+    },
+    "rough_pyramid_slope": {
+      "count": 62000,
+      "terminal": 523,
+      "reward": 0.0792367691532258,
+      "level_normalized": 0.007675953526650706,
+      "term_per_1k": 8.435483870967742
+    },
+    "discrete_obstacles": {
+      "count": 49600,
+      "terminal": 452,
+      "reward": 0.08509942331621724,
+      "level_normalized": 0.005846774347366825,
+      "term_per_1k": 9.112903225806452
+    },
+    "rough": {
+      "count": 49600,
+      "terminal": 900,
+      "reward": 0.016312581339190082,
+      "level_normalized": 0.0008284458037345641,
+      "term_per_1k": 18.14516129032258
+    },
+    "random_grid": {
+      "count": 49600,
+      "terminal": 447,
+      "reward": 0.08386291011687248,
+      "level_normalized": 0.003984603881835937,
+      "term_per_1k": 9.012096774193548
+    }
+  }
+}

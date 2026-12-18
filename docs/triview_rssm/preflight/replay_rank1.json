@@ -1,0 +1,201 @@
+{
+  "source": "teacher_f_wm_v19_gpu89_tgi30000_r500_20261215/rank_1/model_26999.pt",
+  "horizon": 32,
+  "mesh": "d06457fe2500209a2f7b7b921da6ab6bf40c17486838d66f13e007a8f097a037",
+  "sensor": "reconstructed_clean_proprio_and_terrain_depth",
+  "updates": 0,
+  "replay_rows": 512,
+  "window": 8,
+  "batch": 8,
+  "reward_errors": {
+    "rows": 204800,
+    "mesh": {
+      "undesired_contacts": {
+        "max": 0.0,
+        "mean": 0.0,
+        "above_1e_minus_5": 0,
+        "nonzero": 5827
+      },
+      "feet_acc": {
+        "max": 5.960464477539063e-08,
+        "mean": 1.863160598025715e-10,
+        "above_1e_minus_5": 0,
+        "nonzero": 204800
+      },
+      "foot_stumble": {
+        "max": 5.960464477539063e-08,
+        "mean": 1.436274016386463e-10,
+        "above_1e_minus_5": 0,
+        "nonzero": 963,
+        "false_positive": 0,
+        "false_negative": 0
+      },
+      "foot_slip": {
+        "max": 3.099068999290466e-05,
+        "mean": 2.46116769631044e-07,
+        "above_1e_minus_5": 118,
+        "nonzero": 197653
+      },
+      "foot_stance_support": {
+        "max": 0.0053871311247348785,
+        "mean": 6.750004217792593e-07,
+        "above_1e_minus_5": 311,
+        "nonzero": 177657
+      },
+      "unsupported_touchdown": {
+        "max": 1.4901161193847656e-08,
+        "mean": 3.688910635291087e-11,
+        "above_1e_minus_5": 0,
+        "nonzero": 1012,
+        "false_positive": 0,
+        "false_negative": 0
+      },
+      "foot_swept_clearance_gaussian": {
+        "max": 8.66129994392395e-07,
+        "mean": 2.8380753303025585e-09,
+        "above_1e_minus_5": 0,
+        "nonzero": 45095
+      }
+    },
+    "grid_4cm": {
+      "undesired_contacts": {
+        "max": 0.0,
+        "mean": 0.0,
+        "above_1e_minus_5": 0,
+        "nonzero": 5827
+      },
+      "feet_acc": {
+        "max": 5.960464477539063e-08,
+        "mean": 1.863160598025715e-10,
+        "above_1e_minus_5": 0,
+        "nonzero": 204800
+      },
+      "foot_stumble": {
+        "max": 5.960464477539063e-08,
+        "mean": 1.436274016386463e-10,
+        "above_1e_minus_5": 0,
+        "nonzero": 963,
+        "false_positive": 0,
+        "false_negative": 0
+      },
+      "foot_slip": {
+        "max": 3.099068999290466e-05,
+        "mean": 2.46116769631044e-07,
+        "above_1e_minus_5": 118,
+        "nonzero": 197653
+      },
+      "foot_stance_support": {
+        "max": 0.03457812964916229,
+        "mean": 0.00040992198046296835,
+        "above_1e_minus_5": 29755,
+        "nonzero": 177657
+      },
+      "unsupported_touchdown": {
+        "max": 0.10000000149011612,
+        "mean": 1.5136753063416108e-05,
+        "above_1e_minus_5": 31,
+        "nonzero": 1012,
+        "false_positive": 18,
+        "false_negative": 13
+      },
+      "foot_swept_clearance_gaussian": {
+        "max": 0.023502014577388763,
+        "mean": 3.8649603084195405e-05,
+        "above_1e_minus_5": 1334,
+        "nonzero": 45095
+      }
+    }
+  },
+  "contact_coverage": {
+    "upward_15n": {
+      "positives": 329174,
+      "in_range": 329109,
+      "swept_within_1cm": 327823,
+      "touching": 295815
+    },
+    "stumble": {
+      "positives": 987,
+      "in_range": 849,
+      "swept_within_1cm": 816,
+      "touching": 574,
+      "recovered_only_at_next_pose": 19
+    },
+    "stumble_stairs": {
+      "positives": 496,
+      "in_range": 439,
+      "swept_within_1cm": 418,
+      "touching": 270,
+      "recovered_only_at_next_pose": 12
+    },
+    "guard": {
+      "transitions": 204800,
+      "flagged": 17012,
+      "landing": 47936,
+      "flagged_landing": 8362
+    }
+  },
+  "alignment_cache_loss_delta": 0.0,
+  "wm": {
+    "valid_transitions": 64.0,
+    "log_loss": 12.57150936126709,
+    "rssm/kl_sensor_nats": 14.736387252807617,
+    "rssm/kl_privileged_nats": 11.412103652954102,
+    "rssm/kl_view_nats": 11.878557205200195,
+    "rssm/observed_pairs": 56.0
+  },
+  "gradients": {
+    "privileged": 106.46049499511719,
+    "posterior": 4.729849815368652,
+    "prior": 2.6559860706329346,
+    "transition": 104.88024139404297,
+    "load": 182.15487670898438,
+    "residual_force": 92.00746154785156,
+    "actor": 0.04377412796020508,
+    "film": 0.0005257150623947382
+  },
+  "actor": {
+    "actor_grad_norm": 7.933788299560547,
+    "first_action_grad_norm": 0.17182151973247528,
+    "imagined_valid_fraction": 1.0,
+    "actor_effective_horizon": 13.0,
+    "touchdown_cut_fraction": 0.0,
+    "switch_cut_fraction": 0.05859375,
+    "actor_chunk_length": 5.0,
+    "actor_chunk_mse": 0.00013111732550896704,
+    "actor_tail_grad_norm": 5.7509536418365315e-05,
+    "film_grad_norm": 0.0005257150623947382,
+    "feedback": true,
+    "rewards": 28
+  },
+  "dynamics_config": {
+    "physics_dim": 33,
+    "physical_sensor_dim": 38,
+    "memory_dim": 192,
+    "latent_dim": 48,
+    "forecast_steps": 5,
+    "action_chunk": true,
+    "chunk_consistency": 0.05,
+    "kl_weight": 0.1,
+    "view_kl": 0.1,
+    "side_envelope": true,
+    "balance": 0.8,
+    "free_nats": 0.5,
+    "force_calibration": 0.25,
+    "foot_velocity_coef": 0.5,
+    "contact_phase_coef": 0.25,
+    "stumble_coef": 1.0,
+    "switch_guard": true,
+    "contact_adjoint": true,
+    "event_touchdown": true
+  },
+  "frozen_grad": {
+    "wm": 0.0,
+    "sonic": 0.0
+  },
+  "parameters": {
+    "wm": 655663,
+    "sensor": 458316,
+    "actor": 274673,
+    "controller_with_sonic": 15148442
+  }
+}

@@ -1,0 +1,236 @@
+{
+  "source": "teacher_f_wm_v19_gpu89_tgi30000_r500_20261215/rank_0/model_26999.pt",
+  "horizon": 32,
+  "mesh": "d06457fe2500209a2f7b7b921da6ab6bf40c17486838d66f13e007a8f097a037",
+  "sensor": "reconstructed_clean_proprio_and_terrain_depth",
+  "updates": 0,
+  "replay_rows": 512,
+  "window": 8,
+  "batch": 8,
+  "reward_errors": {
+    "rows": 204800,
+    "mesh": {
+      "undesired_contacts": {
+        "max": 0.0,
+        "mean": 0.0,
+        "above_1e_minus_5": 0,
+        "nonzero": 5230
+      },
+      "feet_acc": {
+        "max": 5.960464477539063e-08,
+        "mean": 1.921593439924152e-10,
+        "above_1e_minus_5": 0,
+        "nonzero": 204800
+      },
+      "foot_stumble": {
+        "max": 5.960464477539063e-08,
+        "mean": 1.5061232816471204e-10,
+        "above_1e_minus_5": 0,
+        "nonzero": 1011,
+        "false_positive": 0,
+        "false_negative": 0
+      },
+      "foot_slip": {
+        "max": 2.779439091682434e-05,
+        "mean": 2.5099376443904475e-07,
+        "above_1e_minus_5": 144,
+        "nonzero": 197586
+      },
+      "foot_stance_support": {
+        "max": 0.02237827703356743,
+        "mean": 3.714658589615283e-07,
+        "above_1e_minus_5": 141,
+        "nonzero": 176244
+      },
+      "unsupported_touchdown": {
+        "max": 1.4901161193847656e-08,
+        "mean": 3.64525493123935e-11,
+        "above_1e_minus_5": 0,
+        "nonzero": 993,
+        "false_positive": 0,
+        "false_negative": 0
+      },
+      "foot_swept_clearance_gaussian": {
+        "max": 1.4565885066986084e-06,
+        "mean": 2.9353151020927726e-09,
+        "above_1e_minus_5": 0,
+        "nonzero": 45813
+      }
+    },
+    "grid_4cm": {
+      "undesired_contacts": {
+        "max": 0.0,
+        "mean": 0.0,
+        "above_1e_minus_5": 0,
+        "nonzero": 5230
+      },
+      "feet_acc": {
+        "max": 5.960464477539063e-08,
+        "mean": 1.921593439924152e-10,
+        "above_1e_minus_5": 0,
+        "nonzero": 204800
+      },
+      "foot_stumble": {
+        "max": 5.960464477539063e-08,
+        "mean": 1.5061232816471204e-10,
+        "above_1e_minus_5": 0,
+        "nonzero": 1011,
+        "false_positive": 0,
+        "false_negative": 0
+      },
+      "foot_slip": {
+        "max": 2.779439091682434e-05,
+        "mean": 2.5099376443904475e-07,
+        "above_1e_minus_5": 144,
+        "nonzero": 197586
+      },
+      "foot_stance_support": {
+        "max": 0.03459705039858818,
+        "mean": 0.00039454587385989726,
+        "above_1e_minus_5": 29043,
+        "nonzero": 176244
+      },
+      "unsupported_touchdown": {
+        "max": 0.10000000149011612,
+        "mean": 1.4160191312839743e-05,
+        "above_1e_minus_5": 29,
+        "nonzero": 993,
+        "false_positive": 21,
+        "false_negative": 8
+      },
+      "foot_swept_clearance_gaussian": {
+        "max": 0.01999788172543049,
+        "mean": 3.3579264709260315e-05,
+        "above_1e_minus_5": 1196,
+        "nonzero": 45813
+      }
+    }
+  },
+  "contact_coverage": {
+    "upward_15n": {
+      "positives": 327934,
+      "in_range": 327887,
+      "swept_within_1cm": 326612,
+      "touching": 293719
+    },
+    "stumble": {
+      "positives": 1035,
+      "in_range": 940,
+      "swept_within_1cm": 908,
+      "touching": 658,
+      "recovered_only_at_next_pose": 9
+    },
+    "stumble_stairs": {
+      "positives": 540,
+      "in_range": 507,
+      "swept_within_1cm": 487,
+      "touching": 329,
+      "recovered_only_at_next_pose": 8
+    },
+    "guard": {
+      "transitions": 204800,
+      "flagged": 17214,
+      "landing": 48209,
+      "flagged_landing": 8384
+    }
+  },
+  "alignment_cache_loss_delta": 0.0,
+  "wm": {
+    "valid_transitions": 64.0,
+    "log_loss": 19.102407455444336,
+    "rssm/kl_sensor_nats": 14.313911437988281,
+    "rssm/kl_privileged_nats": 11.399209976196289,
+    "rssm/kl_view_nats": 11.153685569763184,
+    "rssm/observed_pairs": 56.0
+  },
+  "gradients": {
+    "privileged": 110.48316955566406,
+    "posterior": 3.8358139991760254,
+    "prior": 1.9381812810897827,
+    "transition": 126.64855194091797,
+    "load": 249.40478515625,
+    "residual_force": 82.9378433227539,
+    "actor": 0.04688044264912605,
+    "film": 0.0006548912497237325
+  },
+  "actor": {
+    "actor_grad_norm": 168.2754364013672,
+    "first_action_grad_norm": 4.825456619262695,
+    "imagined_valid_fraction": 0.71875,
+    "actor_effective_horizon": 13.75,
+    "touchdown_cut_fraction": 0.0,
+    "switch_cut_fraction": 0.04891304299235344,
+    "actor_chunk_length": 5.0,
+    "actor_chunk_mse": 0.00014979657134972513,
+    "actor_tail_grad_norm": 3.059516302528209e-06,
+    "film_grad_norm": 0.0006548912497237325,
+    "feedback": true,
+    "rewards": 28
+  },
+  "dynamics_config": {
+    "physics_dim": 33,
+    "physical_sensor_dim": 38,
+    "memory_dim": 192,
+    "latent_dim": 48,
+    "forecast_steps": 5,
+    "action_chunk": true,
+    "chunk_consistency": 0.05,
+    "kl_weight": 0.1,
+    "view_kl": 0.1,
+    "side_envelope": true,
+    "balance": 0.8,
+    "free_nats": 0.5,
+    "force_calibration": 0.25,
+    "foot_velocity_coef": 0.5,
+    "contact_phase_coef": 0.25,
+    "stumble_coef": 1.0,
+    "switch_guard": true,
+    "contact_adjoint": true,
+    "event_touchdown": true
+  },
+  "frozen_grad": {
+    "wm": 0.0,
+    "sonic": 0.0
+  },
+  "parameters": {
+    "wm": 655663,
+    "sensor": 458316,
+    "actor": 274673,
+    "controller_with_sonic": 15148442
+  },
+  "benchmark": {
+    "threads": 2,
+    "mode": "CPU eager fp32",
+    "v19_wm_parameters": 5221990,
+    "v19_wm_forward_backward": {
+      "trials": 7,
+      "p50_ms": 235.12199199999998,
+      "p95_ms": 250.69455879999998,
+      "p99_ms": 253.21313895999998
+    },
+    "triview_requery_wm_forward_backward": {
+      "trials": 7,
+      "p50_ms": 233.54068099999998,
+      "p95_ms": 249.45024979999997,
+      "p99_ms": 253.09878836
+    },
+    "triview_wm_forward_backward": {
+      "trials": 7,
+      "p50_ms": 219.581864,
+      "p95_ms": 223.1912322,
+      "p99_ms": 223.45010004
+    },
+    "history_sensor_b1": {
+      "trials": 230,
+      "p50_ms": 2.7054665,
+      "p95_ms": 2.8742680999999997,
+      "p99_ms": 2.94910106
+    },
+    "film_sensor_b1": {
+      "trials": 230,
+      "p50_ms": 3.7475745,
+      "p95_ms": 4.02930535,
+      "p99_ms": 4.4212293900000015
+    }
+  }
+}

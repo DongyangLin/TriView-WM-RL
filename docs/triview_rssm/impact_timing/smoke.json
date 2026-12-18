@@ -1,0 +1,62 @@
+[
+  {
+    "iteration": 0,
+    "wm_loss": 13.992715835571289,
+    "wm_contact_timing": 0.326043963432312,
+    "wm_cuda_graph": true,
+    "actor_cuda_graph": false,
+    "film_enabled": false,
+    "actor_grad_norm": null,
+    "film_grad_norm": null
+  },
+  {
+    "iteration": 1,
+    "wm_loss": 13.457094192504883,
+    "wm_contact_timing": 0.3811550438404083,
+    "wm_cuda_graph": true,
+    "actor_cuda_graph": true,
+    "film_enabled": false,
+    "actor_grad_norm": 0.5016790628433228,
+    "film_grad_norm": null
+  },
+  {
+    "iteration": 2,
+    "wm_loss": 10.987241744995117,
+    "wm_contact_timing": 0.2991005778312683,
+    "wm_cuda_graph": true,
+    "actor_cuda_graph": true,
+    "film_enabled": false,
+    "actor_grad_norm": 0.41712138056755066,
+    "film_grad_norm": null
+  },
+  {
+    "iteration": 3,
+    "wm_loss": 13.362049102783203,
+    "wm_contact_timing": 0.3366410434246063,
+    "wm_cuda_graph": true,
+    "actor_cuda_graph": true,
+    "film_enabled": true,
+    "actor_grad_norm": 0.5849000215530396,
+    "film_grad_norm": 0.00041845295345410705
+  },
+  {
+    "iteration": 4,
+    "wm_loss": 12.929961204528809,
+    "wm_contact_timing": 0.3175385594367981,
+    "wm_cuda_graph": true,
+    "actor_cuda_graph": true,
+    "film_enabled": true,
+    "actor_grad_norm": 0.5278170108795166,
+    "film_grad_norm": 0.00040990387788042426
+  },
+  {
+    "iteration": 5,
+    "wm_loss": 13.072150230407715,
+    "wm_contact_timing": 0.34551262855529785,
+    "wm_cuda_graph": true,
+    "actor_cuda_graph": true,
+    "film_enabled": true,
+    "actor_grad_norm": 0.45905640721321106,
+    "film_grad_norm": 0.00031641212990507483
+  }
+]

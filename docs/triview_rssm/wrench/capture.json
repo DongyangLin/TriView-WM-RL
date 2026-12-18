@@ -1,0 +1,38 @@
+{
+  "tw_ref96_1217": [
+    {
+      "foot_substeps": 2490368,
+      "max_force_error_N": 0.0029296875,
+      "max_normal_error_N": 0.0029296875
+    },
+    {
+      "foot_substeps": 2490368,
+      "max_force_error_N": 0.0029296875,
+      "max_normal_error_N": 0.00213623046875
+    }
+  ],
+  "tw_direct96_1217": [
+    {
+      "foot_substeps": 2490368,
+      "max_force_error_N": 0.000732421875,
+      "max_normal_error_N": 0.000732421875
+    },
+    {
+      "foot_substeps": 2490368,
+      "max_force_error_N": 0.0003662109375,
+      "max_normal_error_N": 0.000732421875
+    }
+  ],
+  "tw_surface96_1217": [
+    {
+      "foot_substeps": 2490368,
+      "max_force_error_N": 0.0009765625,
+      "max_normal_error_N": 0.00146484375
+    },
+    {
+      "foot_substeps": 2490368,
+      "max_force_error_N": 0.00048828125,
+      "max_normal_error_N": 0.0009765625
+    }
+  ]
+}

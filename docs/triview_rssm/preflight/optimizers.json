@@ -1,0 +1,92 @@
+[
+  {
+    "run": "tv_plan36_1217",
+    "iteration": 500,
+    "matched_tensors": {
+      "world_model": 44,
+      "policy": 38,
+      "critic": 6
+    },
+    "actor_adam_steps": {
+      "actor.trunk.0.weight": 200,
+      "actor.trunk.0.bias": 200,
+      "actor.trunk.1.weight": 200,
+      "actor.trunk.1.bias": 200,
+      "actor.trunk.3.weight": 200,
+      "actor.trunk.3.bias": 200,
+      "actor.trunk.4.weight": 200,
+      "actor.trunk.4.bias": 200,
+      "actor.output.weight": 200,
+      "actor.output.bias": 200,
+      "actor.film.0.weight": 0,
+      "actor.film.0.bias": 0,
+      "actor.film.2.weight": 0,
+      "actor.film.2.bias": 0
+    },
+    "wm_steps": 4000,
+    "motion_reloads": 0,
+    "tail_weight_rms": 0.0061317686922848225,
+    "film_final_weight_norm": 0.0,
+    "replay_steps": 200
+  },
+  {
+    "run": "tv_plan36_1217",
+    "iteration": 550,
+    "matched_tensors": {
+      "world_model": 44,
+      "policy": 38,
+      "critic": 6
+    },
+    "actor_adam_steps": {
+      "actor.trunk.0.weight": 250,
+      "actor.trunk.0.bias": 250,
+      "actor.trunk.1.weight": 250,
+      "actor.trunk.1.bias": 250,
+      "actor.trunk.3.weight": 250,
+      "actor.trunk.3.bias": 250,
+      "actor.trunk.4.weight": 250,
+      "actor.trunk.4.bias": 250,
+      "actor.output.weight": 250,
+      "actor.output.bias": 250,
+      "actor.film.0.weight": 50,
+      "actor.film.0.bias": 50,
+      "actor.film.2.weight": 50,
+      "actor.film.2.bias": 50
+    },
+    "wm_steps": 4400,
+    "motion_reloads": 1,
+    "tail_weight_rms": 0.006893429439514875,
+    "film_final_weight_norm": 0.6532708406448364,
+    "replay_steps": 200
+  },
+  {
+    "run": "tv_resume36_1217",
+    "iteration": 566,
+    "matched_tensors": {
+      "world_model": 44,
+      "policy": 38,
+      "critic": 6
+    },
+    "actor_adam_steps": {
+      "actor.trunk.0.weight": 266,
+      "actor.trunk.0.bias": 266,
+      "actor.trunk.1.weight": 266,
+      "actor.trunk.1.bias": 266,
+      "actor.trunk.3.weight": 266,
+      "actor.trunk.3.bias": 266,
+      "actor.trunk.4.weight": 266,
+      "actor.trunk.4.bias": 266,
+      "actor.output.weight": 266,
+      "actor.output.bias": 266,
+      "actor.film.0.weight": 66,
+      "actor.film.0.bias": 66,
+      "actor.film.2.weight": 66,
+      "actor.film.2.bias": 66
+    },
+    "wm_steps": 4528,
+    "motion_reloads": 1,
+    "tail_weight_rms": 0.007141768001019955,
+    "film_final_weight_norm": 0.8037011623382568,
+    "replay_steps": 200
+  }
+]

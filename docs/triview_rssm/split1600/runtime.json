@@ -1,0 +1,285 @@
+[
+  {
+    "run": "triview_split12_gpu89_1600_r500_20261218",
+    "iterations": 1600,
+    "first": 0,
+    "last": 1599,
+    "global_wm_batch": 2048,
+    "global_actor_batch": 2048,
+    "wm_updates": 8,
+    "horizon": 32,
+    "forecast_steps": 5,
+    "action_chunk": true,
+    "peak_reserved_gib": 16.642578125,
+    "numerical_resets_by_rank": [
+      0,
+      0
+    ],
+    "all_wm_updates_applied": true,
+    "all_expected_actor_updates": true,
+    "frozen_sonic_unchanged": true,
+    "training_features": true,
+    "special": [
+      {
+        "iteration": 0,
+        "events": [
+          "wm_graph_capture"
+        ],
+        "seconds": 4.326876154867932,
+        "motion_reload_time": 0.0
+      },
+      {
+        "iteration": 300,
+        "events": [
+          "actor_graph_capture"
+        ],
+        "seconds": 14.871048967121169,
+        "motion_reload_time": 0.0
+      },
+      {
+        "iteration": 499,
+        "events": [
+          "checkpoint"
+        ],
+        "seconds": 5.320335719035938,
+        "motion_reload_time": 0.0
+      },
+      {
+        "iteration": 500,
+        "events": [
+          "motion_reloaded"
+        ],
+        "seconds": 61.24319386808202,
+        "motion_reload_time": 59.61455684690736
+      },
+      {
+        "iteration": 600,
+        "events": [
+          "actor_graph_capture"
+        ],
+        "seconds": 112.15833112387918,
+        "motion_reload_time": 0.0
+      },
+      {
+        "iteration": 999,
+        "events": [
+          "checkpoint"
+        ],
+        "seconds": 5.48858046811074,
+        "motion_reload_time": 0.0
+      },
+      {
+        "iteration": 1000,
+        "events": [
+          "motion_reloaded"
+        ],
+        "seconds": 64.6081072089728,
+        "motion_reload_time": 62.056970328092575
+      },
+      {
+        "iteration": 1499,
+        "events": [
+          "checkpoint"
+        ],
+        "seconds": 5.258092069067061,
+        "motion_reload_time": 0.0
+      },
+      {
+        "iteration": 1500,
+        "events": [
+          "motion_reloaded"
+        ],
+        "seconds": 65.32718350505456,
+        "motion_reload_time": 63.12557430402376
+      },
+      {
+        "iteration": 1599,
+        "events": [
+          "checkpoint"
+        ],
+        "seconds": 5.087607628898695,
+        "motion_reload_time": 0.0
+      }
+    ],
+    "phases": {
+      "wm": {
+        "n": 299,
+        "first": 1,
+        "last": 299,
+        "seconds": {
+          "mean": 1.0078851547221463,
+          "median": 0.9987144710030407,
+          "p95": 1.144043337320909
+        },
+        "collection_time": {
+          "mean": 0.30092501409669536,
+          "median": 0.2928968579508364,
+          "p95": 0.43840750409290197
+        },
+        "wm_update_time": {
+          "mean": 0.7132833144513822,
+          "median": 0.7075555371120572,
+          "p95": 0.7599333016900346
+        },
+        "imagination_sample_time": {
+          "mean": 0.0,
+          "median": 0.0,
+          "p95": 0.0
+        },
+        "actor_critic_time": {
+          "mean": 0.0,
+          "median": 0.0,
+          "p95": 0.0
+        },
+        "wall_s": {
+          "mean": 1.0665429069428551,
+          "median": 1.0565164980944246,
+          "p95": 1.202460626536049
+        },
+        "wm_loss": 1.6036020517349243,
+        "wm_rssm/kl_view_nats": 70.10203552246094,
+        "wm_rssm/kl_privileged_nats": 47.38299369812012,
+        "wm_rssm/kl_sensor_nats": 13.763945579528809,
+        "stumble": {
+          "tp": 18268.0,
+          "fp": 28573.0,
+          "fn": 7406.0,
+          "recall": 0.7115369634649841,
+          "precision": 0.3900002134881834,
+          "f1": 0.5038405847066124
+        },
+        "stumble_stairs": {
+          "tp": 13227.0,
+          "fp": 20411.0,
+          "fn": 5455.0,
+          "recall": 0.7080077079541804,
+          "precision": 0.39321600570783044,
+          "f1": 0.5056192660550459
+        }
+      },
+      "actor": {
+        "n": 297,
+        "first": 301,
+        "last": 599,
+        "seconds": {
+          "mean": 1.7300419413981651,
+          "median": 1.740443988936022,
+          "p95": 1.8593373047187924
+        },
+        "collection_time": {
+          "mean": 0.31954334437006754,
+          "median": 0.3278848279733211,
+          "p95": 0.4337307047098875
+        },
+        "wm_update_time": {
+          "mean": 0.7197151847037891,
+          "median": 0.715604746947065,
+          "p95": 0.7682785865385086
+        },
+        "imagination_sample_time": {
+          "mean": 0.013817790660517986,
+          "median": 0.013652685098350048,
+          "p95": 0.016693434165790676
+        },
+        "actor_critic_time": {
+          "mean": 0.6797584904795231,
+          "median": 0.6793508061673492,
+          "p95": 0.6966942339204252
+        },
+        "wall_s": {
+          "mean": 1.8039339868107227,
+          "median": 1.8110339818522334,
+          "p95": 1.9315340630244464
+        },
+        "wm_loss": 1.5957170724868774,
+        "actor_grad_norm": 0.42073845863342285,
+        "first_action_grad_norm": 0.014815782196819782,
+        "imagined_valid_fraction": 0.951263427734375,
+        "actor_effective_horizon": 12.73291015625,
+        "actor_chunk_mse": 0.00015055215044412762,
+        "actor_tail_grad_norm": 5.506125307874754e-05,
+        "wm_rssm/kl_view_nats": 70.71592330932617,
+        "wm_rssm/kl_privileged_nats": 48.1556396484375,
+        "wm_rssm/kl_sensor_nats": 15.030117988586426,
+        "stumble": {
+          "tp": 91443.0,
+          "fp": 96703.0,
+          "fn": 29010.0,
+          "recall": 0.7591591741177056,
+          "precision": 0.4860214939461907,
+          "f1": 0.5926331582409534
+        },
+        "stumble_stairs": {
+          "tp": 59125.0,
+          "fp": 70995.0,
+          "fn": 21140.0,
+          "recall": 0.7366224381735501,
+          "precision": 0.4543882569935444,
+          "f1": 0.5620647859875941
+        }
+      },
+      "joint": {
+        "n": 994,
+        "first": 601,
+        "last": 1598,
+        "seconds": {
+          "mean": 1.8002986404730918,
+          "median": 1.8135533183813095,
+          "p95": 1.9210408858722077
+        },
+        "collection_time": {
+          "mean": 0.3374210235691335,
+          "median": 0.34685694810468704,
+          "p95": 0.448987106140703
+        },
+        "wm_update_time": {
+          "mean": 0.7226704555571593,
+          "median": 0.720474946545437,
+          "p95": 0.7388340863981284
+        },
+        "imagination_sample_time": {
+          "mean": 0.014840125436313691,
+          "median": 0.01410598203074187,
+          "p95": 0.018286834144964813
+        },
+        "actor_critic_time": {
+          "mean": 0.7260862245164452,
+          "median": 0.7249597030458972,
+          "p95": 0.7484297832241282
+        },
+        "wall_s": {
+          "mean": 1.874531745305847,
+          "median": 1.882037935545668,
+          "p95": 2.0021048400551082
+        },
+        "wm_loss": 1.6658499240875244,
+        "actor_grad_norm": 0.39218248426914215,
+        "first_action_grad_norm": 0.015054906252771616,
+        "imagined_valid_fraction": 0.9458465576171875,
+        "actor_effective_horizon": 12.42529296875,
+        "actor_chunk_mse": 0.0019949583802372217,
+        "actor_tail_grad_norm": 0.0017346806125715375,
+        "film_grad_norm": 0.008513403125107288,
+        "wm_rssm/kl_view_nats": 72.0777702331543,
+        "wm_rssm/kl_privileged_nats": 49.18400192260742,
+        "wm_rssm/kl_sensor_nats": 15.425145149230957,
+        "stumble": {
+          "tp": 516606.0,
+          "fp": 533327.0,
+          "fn": 153908.0,
+          "recall": 0.7704626599892023,
+          "precision": 0.49203711093945995,
+          "f1": 0.6005485783636462
+        },
+        "stumble_stairs": {
+          "tp": 225595.0,
+          "fp": 322465.0,
+          "fn": 92524.0,
+          "recall": 0.7091528641797566,
+          "precision": 0.41162463963799584,
+          "f1": 0.5208969508611961
+        }
+      }
+    }
+  }
+]

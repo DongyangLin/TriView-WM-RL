@@ -1,0 +1,60 @@
+{
+  "wm": [
+    {
+      "seed": 44,
+      "eager_s": 0.9991246799472719,
+      "graph_s": 2.214295616839081,
+      "loss": 13.204365730285645,
+      "loss_delta": 0.0,
+      "relative_gradient_error": 0.0,
+      "max_abs_gradient_error": 0.0
+    },
+    {
+      "seed": 45,
+      "eager_s": 0.6446666780393571,
+      "graph_s": 0.04765496402978897,
+      "loss": 11.364102363586426,
+      "loss_delta": 0.0,
+      "relative_gradient_error": 0.0,
+      "max_abs_gradient_error": 0.0
+    },
+    {
+      "seed": 46,
+      "eager_s": 0.3931765651796013,
+      "graph_s": 0.04737667297013104,
+      "loss": 14.657918930053711,
+      "loss_delta": 0.0,
+      "relative_gradient_error": 0.0,
+      "max_abs_gradient_error": 0.0
+    },
+    {
+      "seed": 47,
+      "eager_s": 0.39100868394598365,
+      "graph_s": 0.04603474400937557,
+      "loss": 15.17276382446289,
+      "loss_delta": 0.0,
+      "relative_gradient_error": 0.0,
+      "max_abs_gradient_error": 0.0
+    }
+  ],
+  "actor": [
+    {
+      "seed": 0,
+      "eager_s": 3.777434572111815,
+      "graph_s": 9.80669274320826,
+      "loss": -1.4500658512115479,
+      "loss_delta": 0.0,
+      "relative_gradient_error": 0.0,
+      "max_abs_gradient_error": 0.0
+    },
+    {
+      "seed": 1,
+      "eager_s": 3.8819537370000035,
+      "graph_s": 0.4113629169296473,
+      "loss": -1.9523218870162964,
+      "loss_delta": 0.0,
+      "relative_gradient_error": 0.0,
+      "max_abs_gradient_error": 0.0
+    }
+  ]
+}

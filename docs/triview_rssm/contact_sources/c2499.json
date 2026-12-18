@@ -1,0 +1,253 @@
+{
+  "iteration": 2499,
+  "scene_from": "logs/rsl_rl/triview_rssm/teacher_f/triview_wrench62_gpu89_30k_r500_20261217/rank_0/model_499.pt",
+  "seed": 42,
+  "feedback": true,
+  "action_noise": 0.1,
+  "scene_fingerprint": "d06457fe2500209a2f7b7b921da6ab6bf40c17486838d66f13e007a8f097a037",
+  "shape": [
+    400,
+    1024
+  ],
+  "audit": {
+    "foot_substeps": 3276800,
+    "max_force_error_N": 0.001953125,
+    "max_normal_error_N": 0.0020751953125,
+    "max_split_force_error_N": 0.0009765625,
+    "max_split_moment_error_Nm": 0.000152587890625,
+    "max_split_normal_error_N": 0.0015869140625,
+    "max_pair_imbalance_N": 0.001953125
+  },
+  "contact_sources": {
+    "version": 1,
+    "groups": [
+      "terrain",
+      "foot_pair",
+      "other_body"
+    ],
+    "object_bits": [
+      "terrain",
+      "left_ankle_pitch_link",
+      "left_ankle_roll_link",
+      "left_elbow_link",
+      "left_hip_pitch_link",
+      "left_hip_roll_link",
+      "left_hip_yaw_link",
+      "left_knee_link",
+      "left_shoulder_pitch_link",
+      "left_shoulder_roll_link",
+      "left_shoulder_yaw_link",
+      "left_wrist_pitch_link",
+      "left_wrist_roll_link",
+      "left_wrist_yaw_link",
+      "pelvis",
+      "right_ankle_pitch_link",
+      "right_ankle_roll_link",
+      "right_elbow_link",
+      "right_hip_pitch_link",
+      "right_hip_roll_link",
+      "right_hip_yaw_link",
+      "right_knee_link",
+      "right_shoulder_pitch_link",
+      "right_shoulder_roll_link",
+      "right_shoulder_yaw_link",
+      "right_wrist_pitch_link",
+      "right_wrist_roll_link",
+      "right_wrist_yaw_link",
+      "torso_link",
+      "waist_roll_link",
+      "waist_yaw_link"
+    ],
+    "feet": [
+      "left_ankle_roll_link",
+      "right_ankle_roll_link"
+    ]
+  },
+  "valid_foot_steps": 819200,
+  "final_hits": 343,
+  "final_env_steps": 296,
+  "any_substep_hits": 736,
+  "substep_hits": 1356,
+  "total_xy_N": {
+    "mean": 401.63055419921875,
+    "p50": 187.41934204101562,
+    "p95": 2138.716796875,
+    "peak": 5493.90869140625
+  },
+  "mixed_load_hits": 75,
+  "opposing": {
+    "count": 208,
+    "true_pair": 208,
+    "precision": 1.0,
+    "recall": 0.7050847457627119
+  },
+  "groups": {
+    "terrain": {
+      "dominant": 1,
+      "dominant_env_steps": 1,
+      "environments": 1,
+      "share_interval": [
+        0.0,
+        0.010077057406306267
+      ],
+      "independent": 1,
+      "independent_hidden": 0,
+      "independent_on_dominant": 1,
+      "contributing": 33,
+      "mixed": 0,
+      "own_xy_N": {
+        "mean": 21.140880584716797,
+        "p50": 21.140880584716797,
+        "p95": 21.140880584716797,
+        "peak": 21.140880584716797
+      },
+      "total_xy_N": {
+        "mean": 21.140880584716797,
+        "p50": 21.140880584716797,
+        "p95": 21.140880584716797,
+        "peak": 21.140880584716797
+      },
+      "above_2kN": 0,
+      "recalled": 0,
+      "predicted_xy_N": {
+        "mean": 5.753303527832031,
+        "p50": 5.753303527832031,
+        "p95": 5.753303527832031,
+        "peak": 5.753303527832031
+      },
+      "mean_abs_error_N": 15.387577056884766,
+      "amplitude_ratio": 0.27214115858078003,
+      "below_half": 1
+    },
+    "foot_pair": {
+      "dominant": 295,
+      "dominant_env_steps": 248,
+      "environments": 135,
+      "share_interval": [
+        0.7936423420906067,
+        0.9144356846809387
+      ],
+      "independent": 454,
+      "independent_hidden": 214,
+      "independent_on_dominant": 240,
+      "contributing": 295,
+      "mixed": 74,
+      "own_xy_N": {
+        "mean": 434.997802734375,
+        "p50": 188.20736694335938,
+        "p95": 2353.747314453125,
+        "peak": 5484.02734375
+      },
+      "total_xy_N": {
+        "mean": 437.0980224609375,
+        "p50": 189.16552734375,
+        "p95": 2353.747314453125,
+        "peak": 5493.90869140625
+      },
+      "above_2kN": 20,
+      "recalled": 0,
+      "predicted_xy_N": {
+        "mean": 3.4455089569091797,
+        "p50": 0.0,
+        "p95": 23.48699951171875,
+        "peak": 139.9607696533203
+      },
+      "mean_abs_error_N": 433.6524963378906,
+      "amplitude_ratio": 0.00788269191980362,
+      "below_half": 294
+    },
+    "other_body": {
+      "dominant": 47,
+      "dominant_env_steps": 47,
+      "environments": 33,
+      "share_interval": [
+        0.08206648379564285,
+        0.20319394767284393
+      ],
+      "independent": 65,
+      "independent_hidden": 18,
+      "independent_on_dominant": 47,
+      "contributing": 47,
+      "mixed": 1,
+      "own_xy_N": {
+        "mean": 187.11097717285156,
+        "p50": 182.7484893798828,
+        "p95": 380.9037780761719,
+        "peak": 433.7328796386719
+      },
+      "total_xy_N": {
+        "mean": 187.11097717285156,
+        "p50": 182.7484893798828,
+        "p95": 380.9037780761719,
+        "peak": 433.7328796386719
+      },
+      "above_2kN": 0,
+      "recalled": 0,
+      "predicted_xy_N": {
+        "mean": 4.550111293792725,
+        "p50": 0.0,
+        "p95": 23.318479537963867,
+        "peak": 101.44796752929688
+      },
+      "mean_abs_error_N": 182.56085205078125,
+      "amplitude_ratio": 0.02431771531701088,
+      "below_half": 45
+    }
+  },
+  "reward_mismatches": 0,
+  "terminal_hits": 11,
+  "initial_level_zero": 222,
+  "level_zero_fraction": 0.5930102467536926,
+  "ratio": [
+    3.0
+  ],
+  "minimum_N": 1.0,
+  "weight_dt": -0.3,
+  "predicted_hits": 44,
+  "correct_hits": 0,
+  "other_partners": {
+    "left_ankle_roll_link": {
+      "right_knee_link": 34
+    },
+    "right_ankle_roll_link": {
+      "left_knee_link": 13
+    }
+  },
+  "terrain_groups": {
+    "flat": {
+      "terrain": 0,
+      "foot_pair": 44,
+      "other_body": 5
+    },
+    "pyramid_stairs": {
+      "terrain": 1,
+      "foot_pair": 42,
+      "other_body": 4
+    },
+    "inverse_pyramid_stairs": {
+      "terrain": 0,
+      "foot_pair": 45,
+      "other_body": 11
+    },
+    "rough_pyramid_slope": {
+      "terrain": 0,
+      "foot_pair": 55,
+      "other_body": 5
+    },
+    "discrete_obstacles": {
+      "terrain": 0,
+      "foot_pair": 33,
+      "other_body": 8
+    },
+    "rough": {
+      "terrain": 0,
+      "foot_pair": 51,
+      "other_body": 13
+    },
+    "random_grid": {
+      "terrain": 0,
+      "foot_pair": 25,
+      "other_body": 1
+    }
+  }
+}
