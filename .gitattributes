@@ -1,20 +1,4 @@
-# copied and modified from https://github.com/NVIDIA/warp/blob/main/.gitattributes
-* text=auto -filter
-*.sh text eol=LF
-# Store binary assets directly in Git without text conversion.
-*.usd -diff -merge -text
-*.dae -diff -merge -text
-*.mtl -diff -merge -text
-*.obj -diff -merge -text
-*.gif -diff -merge -text
-*.png -diff -merge -text
-*.jpg -diff -merge -text
-*.psd -diff -merge -text
-*.mp4 -diff -merge -text
-*.usda -diff -merge -text
-*.hdr -diff -merge -text
-*.pt -diff -merge -text
-*.jit -diff -merge -text
-
-# Archive the original Git patch with its context whitespace.
-/docs/main_backup_history/main_uncommitted.patch -text whitespace=-blank-at-eol
+* text=auto
+*.png binary
+*.pdf binary
+*.pt binary
