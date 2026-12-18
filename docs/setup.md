@@ -18,13 +18,34 @@ python -c 'import torch, newton, warp, mujoco, mujoco_warp; from isaaclab.app im
 
 ## 2. 外部资源
 
-向项目维护者获取匹配的 GEAR SONIC 发布包和带接触事件的训练动作库。以下路径可以是目录或指向现有资源的符号链接。它们都在 Git 忽略范围内。
+### 下载动作库
+
+训练和测试使用私有数据集 [kkZhuang/Perceptive-SONIC-Motions](https://huggingface.co/datasets/kkZhuang/Perceptive-SONIC-Motions/tree/main/motion_library_v9)。先让维护者为你的 Hugging Face 账号开通读取权限。上一步的 `sim` 依赖已包含 `hf` 命令。已登录或已配置 `HF_TOKEN` 时可跳过登录。
+
+```bash
+hf auth login
+python scripts/download_motions.py
+```
+
+| 划分 | 动作和接触标注对数 | 解压目录 |
+| --- | ---: | --- |
+| 训练集 | 18,562 | `.local/motion_library_v9/train/` |
+| 测试集 | 7,889 | `.local/motion_library_v9/test/` |
+
+[下载脚本](../scripts/download_motions.py) 固定数据版本，校验压缩包 SHA-256，解压后核对动作、清单和 50 Hz 双脚接触标注一一对应。默认下载两组，含缓存建议预留 8 GB。已有目录会检查文件名和数量，通过后跳过，不覆盖原文件。两组中有一个同名动作，内容不同，请保留分目录结构。
+
+- 只下载一组可加 `--split train` 或 `--split test`。
+- 自定义位置可加 `--output /data/motion_library_v9`。训练时把 `TRIVIEW_MOTION_LIBS` 指向其 `train/` 子目录，保留 `test/` 用于评测。
+- 已有仿真环境但没有 `hf` 时，运行 `python -m pip install 'huggingface_hub>=1.0'`。
+
+### 准备 G1 资产和冻结权重
+
+GEAR SONIC 发布包需单独获取。以下路径可以是目录或指向已有资源的符号链接，均已由 Git 忽略。
 
 | 资源 | 默认位置及检查项 |
 | --- | --- |
 | GEAR SONIC | `.local/dependencies/GEAR_SONIC/` 下有 `gear_sonic/envs/manager_env/robots/g1.py` 和 `gear_sonic/data/assets/unitree_description/urdf/g1/main_nodex.urdf` 及其网格 |
 | 官方冻结策略 | GEAR SONIC 下的 `models/gear_sonic_official/sonic_release/last.pt` |
-| 训练动作库 | `.local/motion_library_v9/train/` 包含动作、`reference_contact_events_manifest_v1.json` 和清单对应的接触标注 |
 
 ```bash
 export GEAR_SONIC_ROOT="$PWD/.local/dependencies/GEAR_SONIC"

@@ -16,7 +16,7 @@ python scripts/rsl_rl/train.py --help
 
 完整回归用 `CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=2 python -m pytest -q`，其中双进程测试需要允许本机 Gloo 通信。
 
-要跑真实物理仿真，先按[环境指南](docs/setup.md)准备 G1 资产、冻结权重和动作库，再做[单轮检查](docs/training.md#单轮检查)。检查点、训练日志和外部资产均不随仓库分发。
+运行 Newton 仿真前，按[环境指南](docs/setup.md)准备 G1 资产和冻结权重。获得私有数据集访问权后，用 `python scripts/download_motions.py` [下载训练集、测试集和足端接触标注](docs/setup.md#下载动作库)，再做[单轮检查](docs/training.md#单轮检查)。
 
 ## 从哪里读代码
 
