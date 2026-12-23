@@ -8,7 +8,7 @@ import torch
 from triview.training.contact_impulse import ContactPatch
 from triview.training.device_constants import indices_like, values_like
 from triview.training.compact_task import with_gradient
-from triview.training.kinematics import CONTACT_FOOT_LINKS, CONTACT_SITE_OFFSET
+from triview.training.kinematics import CONTACT_FOOT_LINKS, CONTACT_REGIONS, CONTACT_SITE_OFFSET
 from triview.training.rotations import quat_to_mat, so3_exp
 
 from triview.sim.terrain.heightfield import TerrainHeightfield
@@ -111,7 +111,7 @@ class TerrainRewardModel:
         self.side_samples, self.side_radii = _foot_capsule_samples(urdf, env.device)
         if mesh_mode:
             # Counterparts ordered by sensing foot: left foot -> right shank.
-            shanks = ("right_knee_link", "left_knee_link")
+            shanks = tuple(region.opposite_shank for region in CONTACT_REGIONS)
             self.shank_ids = torch.tensor([body_names.index(link) for link in shanks], device=env.device)
             self.shank_samples, self.shank_radii = _foot_capsule_samples(
                 urdf, env.device, shanks, (0., 0., 0.))

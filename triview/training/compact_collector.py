@@ -13,7 +13,7 @@ class CompactCollector(WorldModelCollector):
         if adapter.schema_id!=replay.schema_id:raise ValueError('Compact collector schema differs')
         self.episode_ids=torch.zeros(initial.state.shape[0],dtype=torch.long,device=initial.state.device)
     @torch.no_grad()
-    def collect(self,action,residual,*,before=None,sensor=None,alignment_contact=None):
+    def collect(self,action,residual,*,before=None,sensor=None,alignment_contact=None, decision_fields=None):
         if before is None:
             before = self.adapter.read()
         self.adapter.prepare_action(residual)
@@ -30,6 +30,8 @@ class CompactCollector(WorldModelCollector):
         following = self.last_following = self.adapter.read()
         continuous=torch.isclose(after.state,following.state,atol=1e-6,rtol=1e-5).all(-1)&~ended
         continuous &= torch.isclose(after.physics,following.physics,atol=0,rtol=0).all(-1)
+        if self.replay.config.rssm_dim:
+            continuous &= valid & following.valid
         clock=self.adapter.layout.memory(before.memory)['episode_clock']
         executed=self.adapter.layout.memory(after.memory)['previous_action']
         transition={'state':before.state,'next_state':after.state,
@@ -51,6 +53,9 @@ class CompactCollector(WorldModelCollector):
             if "wrench_by_source" in self.replay.spec:
                 transition["wrench_by_source"] = recorder.by_source
                 transition["contact_object_bits"] = recorder.object_bits
+        if decision_fields is not None:
+            transition.update(decision_fields, **self.adapter.v1_targets)
+            transition["control"] = executed - transition["base_action"]
         self.replay.add(transition,schema_id=self.adapter.schema_id)
         self.episode_ids += (~continuous).long();self.last_continuation=continuous
         return output

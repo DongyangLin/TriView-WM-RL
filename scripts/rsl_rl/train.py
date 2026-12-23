@@ -29,6 +29,51 @@ def parse_args():
     parser.add_argument(
         "--max_iterations", type=int, default=1000, help="Absolute target iteration, including on resume"
     )
+    versions = parser.add_mutually_exclusive_group()
+    versions.add_argument("--v13", action="store_true", default=None, help="v1.13 bounded online critic and imagined MSE")
+    versions.add_argument("--v12", action="store_true", default=None, help="v1.12 full BPTT, contact impulses and sensor action value")
+    versions.add_argument("--v11", action="store_true", default=None, help="v1.11 segmented Actor and calibrated Critic")
+    versions.add_argument("--v10", action="store_true", default=None, help="v1.10 Depth Student camera and paired Newton supervision")
+    parser.add_argument("--response-coef", type=float, help="v1.10 response weight (.1, zero for depth-only)")
+    parser.add_argument("--response-epsilon", type=float, choices=(.01, .03, .05))
+    parser.add_argument("--architecture", choices=("film", "v1"), default="film")
+    parser.add_argument("--v1-eval", type=Path, help="Frozen V1 checkpoint for matched Newton episodes")
+    parser.add_argument("--value-direction-audit",action="store_true", help="Frozen v1.12/v1.13 action-value interventions")
+    parser.add_argument("--reward-direction-audit", action="store_true",
+                        help="Frozen v1.11 sensor Reward Head interventions in Newton")
+    parser.add_argument("--eval-steps", type=int, default=1000)
+    parser.add_argument(
+        "--eval-modes", nargs="+",
+        choices=("base", "none", "physical", "film"),
+        help="Paired Newton evaluation, including the uncorrected 'none' baseline",
+    )
+    parser.add_argument("--eval-film-checkpoint", type=Path)
+    parser.add_argument("--v1-audit", action="store_true", help="Audit reconstruction and gradients on Newton replay")
+    parser.add_argument("--v1-audit-every", type=int, default=0)
+    parser.add_argument("--prefetch-motions", action="store_true", help="v1.13 CPU prefetch with an independent subset seed")
+    parser.add_argument("--paired-audit-gpus", nargs="+", type=int, help="Optional spare physical GPU per rank")
+    parser.add_argument("--training-paired-audit", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--archive-iterations", nargs="+", type=int, default=[])
+    parser.add_argument("--residual-head", choices=("absolute", "quadratic"),
+                        help="V1 residual output, defaults to absolute for new runs")
+    parser.add_argument("--consistency-target", choices=("action", "residual"),
+                        help="Supervise future V1 actions (default) or residuals")
+    parser.add_argument("--train-correction", choices=("none", "physical"),
+                        help="V1 inner correction. Defaults to none for new runs, inherited on resume")
+    parser.add_argument("--fork-train-correction", action="store_true",
+                        help="Change V1 training correction on resume into a fresh run")
+    parser.add_argument("--correction-delay", type=int, default=200)
+    parser.add_argument("--correction-lr", type=float, default=.1)
+    parser.add_argument("--max-update", type=float, default=.02)
+    parser.add_argument("--residual-step-limit", type=float, help="V1 per-step bound (0 disables)")
+    parser.add_argument("--residual-normalization-scale", type=float)
+    parser.add_argument("--step-normalization-scale", type=float)
+    parser.add_argument("--exploration", choices=("trajectory", "action"),
+                        help="V1 Newton collection only. Default: correlated trajectory offsets")
+    parser.add_argument("--exploration-rho", type=float, help="AR(1) offset correlation in [0,1), default .95")
+    parser.add_argument("--nominal-coef", type=float)
+    parser.add_argument("--continuity-coef", type=float, help="Quadratic head only")
+    parser.add_argument("--acceleration-coef", type=float, help="Quadratic head only")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--run_name", default="triview")
@@ -54,11 +99,11 @@ def parse_args():
     parser.add_argument("--max-motions", type=int, default=4096)
     parser.add_argument("--buffer_steps", type=int, default=200)
     parser.add_argument("--replay_budget_gib", type=float, default=8.0)
-    parser.add_argument("--warmup_steps", type=int, default=64)
-    parser.add_argument("--wm_only_iters", type=int, default=300)
+    parser.add_argument("--warmup_steps", type=int, help="Initial collection (v1.9/v1.10 9, legacy 64)")
+    parser.add_argument("--wm_only_iters", type=int, help="WM pretraining iterations (v1.9/v1.10 0, v1.8 1000, legacy 300)")
     parser.add_argument("--utd", type=float, default=0.4)
     parser.add_argument("--wm_window", type=int, default=8)
-    parser.add_argument("--wm_updates", type=int, default=8)
+    parser.add_argument("--wm_updates", type=int, help="WM updates per iteration (v1.9/v1.10 10, legacy 8)")
     parser.add_argument("--triview-rssm", action="store_true", default=True, help=argparse.SUPPRESS)
     parser.add_argument(
         "--action-chunk",
@@ -108,22 +153,21 @@ def parse_args():
         "--real-residual-coef",
         type=float,
         default=None,
-        help="Actor-only squared residual cost at the real replay start",
+        help="v1.8 to v1.10 per-step squared residual control cost (default .01), legacy Actor energy otherwise",
     )
     parser.add_argument(
         "--residual-limit",
         type=float,
         default=None,
-        help="TriView per-joint residual bound before exploration (0 for legacy unbounded policies)",
+        help="Per-joint residual bound (0 disables, default 0 for V1 and .2 for FiLM)",
     )
     parser.add_argument(
         "--chunk-consistency",
         type=float,
-        default=0.05,
-        help="Align future residuals with detached replans inside valid imagination",
+        help="Align future predictions with detached replans inside valid imagination",
     )
     parser.add_argument(
-        "--forecast-steps", type=int, default=5, help="Prior steps for the TriView-RSSM counterfactual"
+        "--forecast-steps", type=int, help="V1 residual steps (default 1) or FiLM prior steps (default 5)"
     )
     parser.add_argument(
         "--actor-graph",
@@ -234,7 +278,7 @@ def parse_args():
         help="WM windows per rank; default splits reference global batch2048 across ranks; 0 explicitly uses local num_envs",
     )
     parser.add_argument(
-        "--pi_batch", type=int, default=2048, help="Global Actor rollout batch, split evenly across ranks"
+        "--pi_batch", type=int, help="Global Actor rollout batch (v1.10 2048, v1.9 4096, legacy 2048)"
     )
     parser.add_argument("--horizon", type=int, default=32)
     parser.add_argument(
@@ -256,7 +300,7 @@ def parse_args():
         "--flat_identity_coef",
         type=float,
         default=0.03,
-        help="Flat-ground identity loss on the mean residual",
+        help="Flat-ground residual energy per valid flat step for new V1 runs",
     )
     parser.add_argument(
         "--upper_waist_coef",
@@ -298,8 +342,42 @@ def parse_args():
             parser.error('Newton training requires Isaac Lab. See docs/setup.md.')
     else:
         add_launcher_args(parser)
-    parser.set_defaults(amp="none", tf32=False, wm_graph=True, actor_graph=True, stumble_coef=2.0)
+    parser.set_defaults(amp="none", tf32=False, wm_graph=True, actor_graph=True, stumble_coef=None)
     args = parser.parse_args()
+    if args.architecture != "v1" and any(x is not None for x in (
+        args.residual_head, args.consistency_target, args.exploration, args.exploration_rho, args.residual_normalization_scale, args.step_normalization_scale
+    )):
+        parser.error("Residual head, exploration and normalization options require V1")
+    if args.training_paired_audit and not args.v1_eval:
+        parser.error("Training audit worker requires a checkpoint")
+    if args.paired_audit_gpus:
+        count = args.nproc_per_node if args.distributed else 1
+        if len(args.paired_audit_gpus) != count or len(set(args.paired_audit_gpus)) != count or min(args.paired_audit_gpus) < 0:
+            parser.error("Provide a distinct spare GPU per local rank")
+    if args.train_correction is not None and (args.architecture != "v1" or args.v1_eval):
+        parser.error("--train-correction requires V1 training")
+    if args.fork_train_correction and (not args.resume or args.train_correction is None):
+        parser.error("--fork-train-correction requires --resume and an explicit --train-correction")
+    if args.value_direction_audit and (args.reward_direction_audit or not args.v1_eval or args.eval_modes or args.eval_film_checkpoint):
+        parser.error("--value-direction-audit requires an exclusive --v1-eval")
+    if args.reward_direction_audit and (not args.v1_eval or args.eval_modes or args.eval_film_checkpoint):
+        parser.error("--reward-direction-audit requires --v1-eval without alternate controllers")
+    if (args.eval_modes or args.eval_film_checkpoint) and not args.v1_eval:
+        parser.error("Evaluation modes require --v1-eval")
+    if args.eval_modes and (len(set(args.eval_modes)) != len(args.eval_modes) or "none" not in args.eval_modes):
+        parser.error("Use unique evaluation modes including the paired baseline 'none'")
+    if bool(args.eval_film_checkpoint) != ("film" in (args.eval_modes or ())):
+        parser.error("Select film and provide --eval-film-checkpoint together")
+    if args.v1_eval and (args.architecture != "v1" or args.distributed or args.resume or args.v1_audit
+                         or not 1 <= args.eval_steps <= 1000):
+        parser.error("V1 evaluation needs --architecture v1, one process, 1..1000 steps and no resume/audit")
+    if args.v1_audit_every < 0 or (args.v1_eval and args.v1_audit_every):
+        parser.error("Periodic audits require training and a nonnegative interval")
+    if (args.v1_audit or args.v1_audit_every) and args.architecture != "v1":
+        parser.error("--v1-audit requires --architecture v1")
+    if args.architecture == "v1" and (args.collect_contact_labels or args.fork_objective
+                                       or args.fork_shank_support or args.fork_unified_contact):
+        parser.error("Legacy solver probes and checkpoint forks require --architecture film")
     if args.impact_timing:
         args.split_wrench = True
     if args.split_wrench:
@@ -408,6 +486,62 @@ def training_config(args):
         if args.resume
         else None
     )
+    if args.architecture == "v1" and (prior or args.v1_eval):
+        from triview.rssm.trajectory import TrajectoryConfig
+
+        origin = prior or torch.load(args.v1_eval, weights_only=True, mmap=True, map_location="cpu")["metadata"]
+        if origin.get("lineage") != "triview_v1":
+            raise ValueError("V1 requires a V1 checkpoint")
+        curve = TrajectoryConfig.from_saved(origin["trajectory"])
+        head = origin["policy_architecture"]
+        args.legacy_absolute = origin["runner_version"] == 5
+        args.legacy_replay = origin["runner_version"] < 7
+        args.legacy_v7 = origin["runner_version"] == 7
+        args.legacy_v8 = origin["runner_version"] == 8
+        version = origin["runner_version"]
+        if any(getattr(args, f"v{v}") and version != v for v in (10, 11, 12, 13)):
+            raise ValueError("Requested version differs from checkpoint")
+        args.v13 = version == 13
+        args.v12 = version == 12
+        args.v11 = version == 11
+        args.v10 = version in (10, 11, 12, 13)
+        if (args.v11 or args.v12 or args.v13) and args.stumble_coef is None:
+            args.stumble_coef = origin["dynamics_config"]["stumble_coef"]
+        if args.v10:
+            for key in ("response_coef", "response_epsilon"):
+                if getattr(args, key) is None:
+                    setattr(args, key, origin["config"][key])
+        if args.forecast_steps is not None and args.forecast_steps != curve.steps:
+            raise ValueError("Changing forecast steps requires a fresh run")
+        if args.residual_head is not None and args.residual_head != head:
+            raise ValueError("Changing the residual head requires a fresh run")
+        if head == "absolute" and "physical" in (args.eval_modes or ()):
+            raise ValueError("Physical correction evaluation requires a quadratic checkpoint")
+        defaults = dict(
+            residual_head=head,
+            consistency_target=origin["config"].get("consistency_target", "residual"),
+            forecast_steps=curve.steps,
+            wm_only_iters=origin["config"]["wm_only_iters"],
+            warmup_steps=origin["config"]["warmup_steps"],
+            wm_updates=origin["config"]["wm_updates"],
+            real_residual_coef=origin["config"].get("real_residual_coef", 0.),
+            nominal_coef=origin["dynamics_config"]["nominal_coef"],
+            chunk_consistency=origin["dynamics_config"]["chunk_consistency"],
+            residual_limit=curve.limit or 0., residual_step_limit=curve.step_limit or 0.,
+            residual_normalization_scale=curve.residual_normalization_scale,
+            step_normalization_scale=curve.step_normalization_scale,
+            exploration=origin["config"].get("exploration", "action"),
+            exploration_rho=origin["config"].get("exploration_rho", .95),
+        )
+        for key, value in defaults.items():
+            if getattr(args, key) is None:
+                setattr(args, key, value)
+    if args.architecture == "v1" and prior:
+        args.source_train_correction = prior["config"].get("train_correction", "physical")
+        if args.train_correction is None:
+            args.train_correction = args.source_train_correction
+        if args.fork_train_correction != (args.train_correction != args.source_train_correction):
+            raise ValueError("Use --fork-train-correction only when changing training correction")
     if args.shank_support is None or args.unified_contact is None:
         origin = prior
         if args.collect_contact_labels:
@@ -437,6 +571,8 @@ def training_config(args):
             else TriViewTrainingConfig.critic_huber_delta
         )
 
+    if args.stumble_coef is None:
+        args.stumble_coef = 2.
     # Batch sizes are resolved by for_num_envs once the world size is known.
     options = {
         field.name: getattr(args, field.name)
@@ -445,7 +581,13 @@ def training_config(args):
     }
     options['wm_hidden'] = tuple(args.wm_hidden)
     options['replay_budget_bytes'] = int(args.replay_budget_gib * 1024**3)
-    return TriViewTrainingConfig(**options)
+    config = TriViewTrainingConfig(**options)
+    if (args.v1_audit or args.v1_audit_every) and not config.v9 and config.warmup_steps < 32:
+        raise ValueError("Legacy V1 audits require at least 32 warmup steps")
+    args.warmup_steps, args.wm_updates, args.pi_batch = config.warmup_steps, config.wm_updates, config.pi_batch
+    args.wm_only_iters = config.wm_only_iters
+    args.real_residual_coef = config.real_residual_coef
+    return config
 
 
 def launch(args):
@@ -474,11 +616,11 @@ def launch(args):
     if args.resume and args.distributed:
         args.resume = Path(str(args.resume).replace("{rank}", str(rank)))
     if (
-        (args.fork_objective or args.fork_shank_support or args.fork_unified_contact)
+        (args.fork_objective or args.fork_shank_support or args.fork_unified_contact or args.fork_train_correction)
         and run_dir.exists()
         and any(run_dir.iterdir())
     ):
-        raise FileExistsError("Use an empty output directory for objective forks")
+        raise FileExistsError("Use an empty output directory for checkpoint forks")
     if args.resume and args.resume.is_dir():
         if args.distributed:
             common = None
@@ -519,7 +661,14 @@ def main():
 
     if args.distributed:
         torch.cuda.set_device(local_rank)
-    worker_seed = args.seed + rank
+    plan = None
+    worker_rank = rank
+    if args.training_paired_audit:
+        saved = torch.load(args.v1_eval, map_location="cpu", mmap=True, weights_only=True)
+        worker_rank = saved["metadata"]["rank"]
+        plan = saved["runner_state"]["motion_plan"]
+        del saved
+    worker_seed = args.seed + worker_rank
     random.seed(worker_seed)
     np.random.seed(worker_seed)
     torch.manual_seed(worker_seed)
@@ -528,13 +677,16 @@ def main():
         flush=True,
     )
     config = training_config(args)
+    if (args.prefetch_motions or args.paired_audit_gpus or args.training_paired_audit) and not config.v13:
+        raise ValueError("Asynchronous training options require v1.13")
     motion_bank = MotionBank(
         motion_root,
         args.sonic_root,
         num_envs=args.num_envs,
         device=args.device or "cuda:0",
-        max_motions=args.max_motions,
+        max_motions=args.max_motions, plan=plan, training_storage=config.v13,
     )
+    motion_bank.pinned_start = bool(args.v1_eval and not args.training_paired_audit)
     robot_cfg, provenance = original_sonic_robot_cfg(args.sonic_root, args.native_asset_cache)
     scene_cfg = make_native_scene_cfg(robot_cfg, num_envs=args.num_envs, full_terrain=args.full_terrain)
     sim_cfg = make_native_sim_cfg(args.device or "cuda:0", args)
@@ -555,7 +707,8 @@ def main():
             random.setstate(python_state)
             np.random.set_state(numpy_state)
         env = TriViewEnv(
-            scene, sim, robot_cfg, None, quaternion_ops=qops, motion_bank=motion_bank, training_features=True
+            scene, sim, robot_cfg, None, quaternion_ops=qops, motion_bank=motion_bank, training_features=True,
+            sonic_stride=4 if config.v8 and (not args.v1_eval or args.training_paired_audit) else 0,
         )
         adapter = CompactReplayAdapter(
             env,
@@ -580,6 +733,7 @@ def main():
                 runner.resume(
                     args.resume,
                     fork_objective=args.fork_objective,
+                    fork_train_correction=args.fork_train_correction,
                     fork_shank_support=args.fork_shank_support,
                     fork_unified_contact=args.fork_unified_contact,
                 )
@@ -594,7 +748,10 @@ def main():
                     )
                     + "\n"
                 )
-            if args.collect_contact_labels:
+            if args.v1_eval:
+                from scripts.diagnostics.eval_v1 import evaluate
+                evaluate(runner, args)
+            elif args.collect_contact_labels:
                 if args.fd_probe == 'physics':
                     from scripts.diagnostics.audit_newton import replay_newton
 
@@ -623,7 +780,15 @@ def main():
                     "[WM-runner] TriView RSSM with G1 tracking rewards, observation noise, DR33 and curriculum",
                     flush=True,
                 )
-                runner.learn(args.max_iterations)
+                worker = None
+                if args.paired_audit_gpus:
+                    from scripts.diagnostics.async_audit import PairedAudit
+                    worker = PairedAudit(args, local_rank, run_dir)
+                runner.learn(args.max_iterations, audit_every=args.v1_audit_every, archive=args.archive_iterations,
+                             prefetch=args.prefetch_motions, paired_worker=worker)
+                if args.v1_audit and runner.replay.size >= 32:
+                    from scripts.diagnostics.audit_v1 import audit
+                    audit(runner)
             device = torch.device(args.device or "cuda:0")
             if device.type == "cuda":
                 memory = {

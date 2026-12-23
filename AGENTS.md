@@ -11,4 +11,4 @@
 - After launch, verify the tmux session, process/GPU allocation, and initial training output (normally iteration 0), then return. Do not idle-wait for training to finish unless the user explicitly asks for monitoring.
 - **RSI spawn contract (frozen):** `commands.motion.rebase_rsi_xy_to_env_origin=True` by default. Frame-0 (or mid-clip) RSI rebases XY onto the subterrain origin and mesh-snaps Z there; do not disable for training. TCRS `spawn_xy = origins − rsi_xy_anchor`.
 - **Clip start / episode (2026-09-22):** train `commands.motion.sample_start_with_episode_horizon=True` — long clips `t0∼U(0,T−20s)` then play 20 s; short clips still `[0,T]` then `motion_time_out`. `episode_length_s=20.0`; `tcrs_max_horizon=1000`. Eval/Record keep horizon sampling **False** (schedule-pinned starts). `start_from_first_frame=True` remains the short-clip / horizon-off fallback.
-- Use the repository skill `oppo-grail-perceptive-sonic` for detailed implementation, evaluation, diagnosis, and experiment-log conventions.
+- Use the repository skill `triview-wm` for detailed implementation, evaluation, diagnosis, and experiment-log conventions.

@@ -55,6 +55,9 @@ class ImaginedUpdateConfig:
     critic_minibatches: int = 4
     max_grad_norm: float = 1.
     real_residual_coef: float = 0.
+    control_cost_coef: float = 0.
+    segment_steps: int = 0
+    action_clip: object | None = None
     imagination_guard: bool = False
     real_value_coef: float = 0.
     adaptive_value: bool = False
@@ -69,6 +72,8 @@ class ImaginedUpdateConfig:
             raise ValueError("State confidence requires adaptive value gradients")
         if not 0. <= self.critic_huber_delta < float("inf"):
             raise ValueError("Invalid Critic Huber threshold")
+        if not 0. <= self.control_cost_coef < float("inf") or (self.control_cost_coef and self.real_residual_coef):
+            raise ValueError("Use either per-step control cost or separate residual energy")
         if not 0. <= self.real_residual_coef < float("inf"):
             raise ValueError("Invalid real-start residual coefficient")
         if not 0 < self.gamma <= 1 or not 0 <= self.lam <= 1:

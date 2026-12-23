@@ -67,6 +67,13 @@ def test_auxiliary_cost_excludes_legs_dead_lanes_and_post_cut_steps():
     torch.testing.assert_close(fraction, torch.tensor(2/3))
     active = torch.stack([residual[0, 0], residual[0, 1], residual[1, 1]])
     torch.testing.assert_close(identity, flat_identity_loss(active, torch.tensor([1., 0., 1.])))
+    assert identity == 29.
+    legacy = residual_costs(residual, heights, ids, valid, bootstrap, flat_only=False)[1]
+    torch.testing.assert_close(legacy, identity * fraction)
+    rough = heights.detach().clone()
+    rough[..., :8] = .1
+    no_flat = residual_costs(residual, rough, ids, valid, bootstrap)[1]
+    assert no_flat == 0 and not torch.autograd.grad(no_flat, residual)[0].any()
     torch.testing.assert_close(upper, upper_waist_residual_magnitude_loss(active, ids))
     grad, = torch.autograd.grad(identity, residual, retain_graph=True)
     assert grad[0, 0].count_nonzero() == grad[1, 1].count_nonzero() == 29

@@ -16,9 +16,10 @@ def compute_flat_mask(frame: torch.Tensor, variance_threshold: float = 1.0e-4) -
 
 
 def flat_identity_loss(delta_h: torch.Tensor, flat_mask: torch.Tensor) -> torch.Tensor:
-    """Average the squared residual across all samples, with zero cost on rough terrain."""
-    values = delta_h.reshape(delta_h.shape[0], -1).square().sum(dim=-1)
-    return (values * flat_mask.reshape(-1).to(values)).mean()
+    """Average squared joint norms over flat samples only."""
+    mask = flat_mask.reshape(-1).bool()
+    selected = torch.where(mask[:, None], delta_h.flatten(1), 0.)
+    return selected.square().sum() / mask.sum().clamp_min(1)
 
 
 def upper_waist_residual_magnitude_loss(

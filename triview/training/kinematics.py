@@ -19,10 +19,26 @@ from .rotations import so3_exp
 from .state import PhysicalState
 
 
-CONTACT_FOOT_LINKS = ("left_ankle_roll_link", "right_ankle_roll_link")
+class ContactRegion(NamedTuple):
+    link: str
+    opposite_shank: str
+    paired_region: int | None  # Only the owner decodes the unordered pair.
+
+
+# Row order defines the contact sites, capsule samples, filter slots and output scatter.
+CONTACT_REGIONS = (
+    ContactRegion("left_ankle_roll_link", "right_knee_link", 1),
+    ContactRegion("right_ankle_roll_link", "left_knee_link", None),
+)
+CONTACT_FOOT_LINKS = tuple(region.link for region in CONTACT_REGIONS)
 # The TGI G1 sites are fixed in the ankle-roll frames, which match the G1 URDF.
 # See tgi/src/tgi/assets/g1_kinematics.xml at 37720444 and TGI_LICENSE.
 CONTACT_SITE_OFFSET = (0.04, 0.0, -0.037)
+
+
+class BodyPose(NamedTuple):
+    position: torch.Tensor
+    rotation: torch.Tensor
 
 
 class BodyState(NamedTuple):
@@ -125,28 +141,39 @@ class DifferentiableKinematics(nn.Module):
         if state != self.get_extra_state():
             raise ValueError("Kinematics checkpoint asset or joint/body order mismatch")
 
-    def _forward_tree(self, state: PhysicalState):
+    def _forward_tree(self, state: PhysicalState, *, pose_only=False):
         p, R, v, w, q, qd = state
         angle = torch.nn.functional.pad(q, (0, 1)).index_select(-1, self.joint_ids)
-        speed = torch.nn.functional.pad(qd, (0, 1)).index_select(-1, self.joint_ids)
+        if not pose_only:
+            speed = torch.nn.functional.pad(qd, (0, 1)).index_select(-1, self.joint_ids)
         relative = so3_exp(self.axes[1:] * angle.unsqueeze(-1))
         positions, rotations = [p.unsqueeze(-2)], [R.unsqueeze(-3)]
         velocities, angular = [v.unsqueeze(-2)], [w.unsqueeze(-2)]
-        hinge_axes = [torch.zeros_like(positions[0])]
+        hinge_axes = [] if pose_only else [torch.zeros_like(positions[0])]
         for lo, hi in self.levels:
             parent = self.parent_ids[lo:hi]
             Rp = rotations[-1].index_select(-3, parent)
-            wp = angular[-1].index_select(-2, parent)
+            if not pose_only:
+                wp = angular[-1].index_select(-2, parent)
             displacement = (Rp @ self.offset_position[lo:hi, :, None]).squeeze(-1)
             Ri = Rp @ self.offset_rotation[lo:hi]
-            axis = (Ri @ self.axes[lo:hi, :, None]).squeeze(-1)
+            if not pose_only:
+                axis = (Ri @ self.axes[lo:hi, :, None]).squeeze(-1)
             positions.append(positions[-1].index_select(-2, parent) + displacement)
             rotations.append(Ri @ relative[..., lo-1:hi-1, :, :])
+            if pose_only:
+                continue
             velocities.append(velocities[-1].index_select(-2, parent) + torch.cross(wp, displacement, dim=-1))
             angular.append(wp + axis * speed[..., lo-1:hi-1, None])
             hinge_axes.append(axis)
+        if pose_only:
+            return BodyPose(torch.cat(positions, -2).index_select(-2, self.body_ids),
+                            torch.cat(rotations, -3).index_select(-3, self.body_ids))
         return (torch.cat(positions, -2), torch.cat(rotations, -3), torch.cat(velocities, -2),
                 torch.cat(angular, -2), torch.cat(hinge_axes, -2).index_select(-2, self.hinge_ids))
+
+    def body_pose(self, state: PhysicalState) -> BodyPose:
+        return self._forward_tree(state, pose_only=True)
 
     def forward(self, state: PhysicalState, com_offsets: torch.Tensor) -> BodyState:
         return self._body_state(self._forward_tree(state), com_offsets)

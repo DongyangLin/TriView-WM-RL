@@ -19,13 +19,17 @@ class ChunkPrediction(NamedTuple):
     residual_chunk: torch.Tensor
 
 
-def chunk_consistency_loss(chunks, valid, bootstrap):
+def chunk_consistency_loss(chunks, valid, bootstrap, *, nominal=None):
     """Anchor unused tail actions to subsequent closed-loop decisions in imagination.
 
+    With nominal forecasts, match final actions while keeping the nominal
+    head exclusively supervised by real base actions.
     Later decisions are detached targets only. A cut at t keeps action t,
     while no pair can cross that boundary or reach an invalid destination.
     Normalize like the other Actor costs, per active step.
     """
+    if nominal is not None:
+        chunks = nominal.detach() + chunks
     before_cut = torch.cat((torch.ones_like(valid[:1]), (~bootstrap[:-1] & valid[:-1]).cumprod(0).bool()))
     active = valid & before_cut
     steps = min(chunks.shape[2], len(chunks))

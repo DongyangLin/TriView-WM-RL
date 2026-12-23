@@ -3,11 +3,13 @@
 # See licenses/rsl_rl/LICENSE for the full license text.
 
 """SuperMimic BPTT/TD(lambda), with external compact task evaluation."""
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
 import torch
 from .state import PhysicalState, select_lanes, state_is_valid
 from .trainer import frozen_parameters,ImaginedUpdateConfig
-from .distributed import all_ranks_have, average_gradients, sample_weighted_loss
+from .segmented import actor_sum, global_sum, segment_metrics
+from .distributed import active, all_rank_flags, all_ranks_have, average_gradients, minibatch_weights, sample_weighted_loss
 
 @dataclass
 class CompactStart:
@@ -18,7 +20,8 @@ class CompactStart:
     physics:torch.Tensor
     foot_history:torch.Tensor | None = None
     initial_contact:torch.Tensor | None = None
-    sensor_prefix:tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    sensor_prefix:tuple[torch.Tensor, ...] | None = None
+    residual_velocity: torch.Tensor | None = None
 
 
 def touchdown_cut(contacts, initial_contact, unsupported):
@@ -46,6 +49,35 @@ def valid_prefix_returns(rewards, terminals, values, valid, bootstrap, gamma, la
     return torch.stack(targets[::-1])
 
 
+@torch.no_grad()
+def critic_targets(rewards, terminals, raw, valid, cuts, config, v_max):
+    """Freeze the pre-update values used for TD(lambda) and all critic epochs."""
+    values = raw if v_max is None else raw.clamp_max(v_max)
+    labels = valid_prefix_returns(rewards, terminals, values, valid, cuts, config.gamma, config.lam)
+    if v_max is not None:
+        labels = labels.clamp_max(v_max)
+    return values, labels
+
+
+@torch.no_grad()
+def critic_bound_metrics(raw, valid, done, timeout, v_max):
+    # Count only actual Actor handoffs, including a rejected suffix and time limits.
+    last = ~torch.cat((valid[1:], torch.zeros_like(valid[:1])))
+    handoff = valid & (done < .5) & (last | timeout)
+    samples = raw[:-1][valid].float()
+    stats = {
+        "critic/v_max": raw.new_tensor(v_max),
+        "critic/raw_samples": valid.sum(),
+        "critic/above_max_fraction": ((raw[:-1] > v_max) & valid).sum() / valid.sum().clamp_min(1),
+        "critic/bootstrap_samples": handoff.sum(),
+        "critic/bootstrap_clamp_fraction": ((raw[1:] > v_max) & handoff).sum() / handoff.sum().clamp_min(1),
+    }
+    if samples.numel():
+        q = torch.quantile(samples, samples.new_tensor([.50, .95, .99]))
+        stats.update(zip(("critic/raw_p50", "critic/raw_p95", "critic/raw_p99"), q))
+    return stats
+
+
 def real_residual_energy(residual, valid):
     """Per valid start, sum over joints in native SONIC action units."""
     commands = torch.where(valid[:, None], residual.float(), 0.)
@@ -67,7 +99,19 @@ def actor_prefix_stats(rewards, terminals, valid, bootstrap, gamma, actor_return
                 actor_effective_horizon=prefix.sum() / n)
 
 
-def residual_costs(residuals, heights, joint_ids, valid, bootstrap):
+def discounted_weights(valid, gamma):
+    steps = torch.arange(len(valid), device=valid.device, dtype=torch.float32)
+    return valid * (gamma ** steps)[:, None]
+
+
+def discounted_residual_energy(residuals, valid, gamma):
+    """Squared joint norm of each executed replan, averaged over discounted valid steps."""
+    weights = discounted_weights(valid, gamma)
+    commands = torch.where(valid[..., None], residuals.float(), 0.)
+    return (weights * commands.square().sum(-1)).sum() / weights.sum().clamp_min(1)
+
+
+def residual_costs(residuals, heights, joint_ids, valid, bootstrap, *, flat_only=True):
     """Average residual costs through the last valid imagined transition."""
     before_cut = torch.cat((torch.ones_like(valid[:1]), (~bootstrap[:-1]).cumprod(0).bool()))
     active = valid & before_cut
@@ -79,9 +123,9 @@ def residual_costs(residuals, heights, joint_ids, valid, bootstrap):
         return upper, upper.new_zeros(()), upper.new_zeros(()), count
     from triview.sonic.losses import compute_flat_mask
     flat = compute_flat_mask(heights.detach().reshape(active.numel(), -1)).reshape_as(active)
-    # Flat samples contribute the squared norm. Non-flat rows still count in the mean.
-    identity = (squared.sum(-1) * flat).sum() / denom
-    return upper, identity, (active * flat).sum() / denom, count
+    flat_count = (active * flat).sum()
+    identity = (squared.sum(-1) * flat).sum() / (flat_count.clamp_min(1) if flat_only else denom)
+    return upper, identity, flat_count / denom, count
 
 
 # Conservative envelope for G1 at 20 ms, checked against both
@@ -111,6 +155,9 @@ def critic_regression(error, delta):
 def _actor_rollout(model, task, policy, critic, provider, start, contexts, config,
                    kernels, upper_waist_coef, flat_identity_coef, first_delta):
     """Local differentiable objective. Optimizers and rank reductions stay outside."""
+    if getattr(model, "v1", False):
+        from .physical_rollout import actor_rollout
+        return actor_rollout(model, task, policy, critic, provider, start, contexts, config, first_delta, flat_identity_coef)
     state=PhysicalState(*(v.detach() for v in start.state));z=start.geometry.detach();m=start.memory.detach();history=start.history.detach()
     foot_history = start.foot_history.detach() if start.foot_history is not None else None
     xi=start.physics.detach();normalized=task.physics.normalize(xi);contexts=contexts.detach();H=len(contexts)-1
@@ -324,7 +371,7 @@ def _actor_rollout(model, task, policy, critic, provider, start, contexts, confi
     if residuals:
         upper, identity, flat_fraction, aux_count = residual_costs(
             torch.stack(residuals), torch.stack(heights) if heights else None,
-            policy.upper_waist_ids, valid, bootstrap)
+            policy.upper_waist_ids, valid, bootstrap, flat_only=False)
     return (objective, upper, identity, consistency, flat_fraction, aux_count, count,
             initial_features, next_features.detach(), R.detach(), D.detach(), valid, time_limits,
             live, bootstrap, torch.stack(reward_parts),
@@ -333,17 +380,101 @@ def _actor_rollout(model, task, policy, critic, provider, start, contexts, confi
             diagnostics, anchor_cost.detach())
 
 
-def compact_actor_critic_update(model,task,policy,critic,provider,start,contexts,actor_optimizer,critic_optimizer,config=ImaginedUpdateConfig(),*,real_values=None,timings=None,actor_graph=None,kernels=None,upper_waist_coef=0.,flat_identity_coef=0.):
-    # Opt-in synchronized profiling only; normal training introduces no extra
-    # CUDA synchronization. Mirrors the reference repository's PROFILE splits.
-    import time
-    clock=[0.]
+def weighted_rollout_loss(objective, energy, auxiliary, identity, starts, steps, flat_fraction, valid, gamma):
+    """Combine rank-local means with their own denominators in one collective."""
+    flat_count = (flat_fraction * steps).round()
+    if energy is None:
+        counts = torch.stack((starts, steps, flat_count))
+        return sample_weighted_loss(torch.stack((objective, auxiliary, identity)), counts).sum()
+    mass = discounted_weights(valid, gamma).sum()
+    counts = torch.stack((starts, mass, steps, flat_count))
+    terms = torch.stack((objective - energy, energy, auxiliary, identity))
+    return sample_weighted_loss(terms, counts).sum()
+
+
+def actor_batch(graph, model, task, policy, critic, provider, start, contexts, config,
+                kernels, upper_coef, flat_coef, first_delta):
+    """Replay equal V9 sub-batches on backward to bound H=32 activation memory.
+
+    Checkpoint restores each sub-batch's RNG state. The copied summaries stay valid
+    across replays of the same CUDA graph. Optimizers still see one global batch.
+    """
+    run = graph or _actor_rollout
+    size = len(first_delta)
+    from .segmented import actor_chunk_size
+    full = getattr(getattr(model, "config", None), "action_value", False)
+    chunk = actor_chunk_size(size, full)
+    if full and chunk >= 128 and start.sensor_prefix is not None and len(start.sensor_prefix) > 5:
+        # One common capacity for all replays sharing this graph. Never drop an
+        # image if reset timing or a short replay skews the two phases.
+        phase = start.sensor_prefix[5].reshape(-1, chunk).sum(1)
+        capacity = (chunk * 5 + 7) // 8
+        provider = copy(provider)
+        provider.camera_capacity = capacity if (torch.maximum(phase, chunk - phase) <= capacity).all() else None
+    if getattr(model, "dynamics", None) is None or size == chunk:
+        return run(model, task, policy, critic, provider, start, contexts, config,
+                   kernels, upper_coef, flat_coef, first_delta)
+
+    from torch.utils.checkpoint import checkpoint
+
+    second = getattr(graph, "second", None) if full and size == 2 * chunk else None
+
+    def evaluate(delta, index):
+        if getattr(config, "action_clip", None) is not None and torch.is_grad_enabled():
+            delta.register_hook(lambda grad: config.action_clip.save_chunk(index))
+        local = replace(start, state=PhysicalState(*(x[index] for x in start.state)),
+                        geometry=start.geometry[index], memory=start.memory[index], history=start.history[index],
+                        physics=start.physics[index], sensor_prefix=tuple(x[index] for x in start.sensor_prefix),
+                        residual_velocity=start.residual_velocity[index])
+        inputs = copy(provider)
+        inputs.physics = local.physics
+        # Capture requires grad mode even on checkpoint's first, detached pass.
+        with torch.enable_grad():
+            forward = second if second is not None and index.start else run
+            result = forward(model, task, policy, critic, inputs, local, contexts[:, index], config,
+                         kernels, upper_coef, flat_coef, delta)
+        return tuple(x.clone() for x in result)
+
+    rows = []
+    for offset in range(0, size, chunk):
+        index = slice(offset, offset + chunk)
+        delta = first_delta[index]
+        if offset + chunk == size and full:
+            # The last forward owns the graph buffers. This zero-valued dependency
+            # forces its backward (including save_chunk) before any checkpoint replay.
+            delta = delta + rows[-1][0] * 0.
+            row = evaluate(delta, index)
+        elif second is not None:
+            # The second graph has a private pool. The first graph's saved
+            # activations survive until backward without a checkpoint replay.
+            row = evaluate(delta, index)
+        else:
+            row = checkpoint(evaluate, delta, index, use_reentrant=True)
+        rows.append((*row[:3], *(x.detach() for x in row[3:])))
+    fields = tuple(zip(*rows))
+    starts, steps = torch.stack(fields[6]), torch.stack(fields[5])
+    flat = (torch.stack(fields[4]) * steps).round()
+
+    def mean(field, counts):
+        return (torch.stack(fields[field]) * counts).sum() / counts.sum().clamp_min(1)
+
+    # V9 has neither chunk consistency nor a standalone energy term.
+    segments = (torch.stack([v[::config.segment_steps].sum() for v in fields[11]])
+                if getattr(config, "segment_steps", 0) else starts)
+    return (mean(0, segments), mean(1, steps), mean(2, flat), rows[0][3],
+            flat.sum() / steps.sum().clamp_min(1), steps.sum(), starts.sum(),
+            *(torch.cat(fields[i], dim=0 if i in (7, 13) else 1) for i in range(7, 19)), rows[0][-1])
+
+
+def compact_actor_critic_update(
+    model, task, policy, critic, provider, start, contexts, actor_optimizer, critic_optimizer,
+    config=ImaginedUpdateConfig(), *, nominal_batch=None, real_values=None, target_critic=None,
+    real_rng=None, audit_segments=False, timings=None, actor_graph=None, kernels=None,
+    upper_waist_coef=0., flat_identity_coef=0.,
+):
     def mark(name=None):
-        if timings is None:return
-        if start.geometry.is_cuda:torch.cuda.synchronize(start.geometry.device)
-        now=time.perf_counter()
-        if name is not None:timings[name]=now-clock[0]
-        clock[0]=now
+        if timings is not None:
+            timings.mark(name)
     mark()
     z = start.geometry
     model.zero_grad(set_to_none=True)
@@ -353,37 +484,83 @@ def compact_actor_critic_update(model,task,policy,critic,provider,start,contexts
     residuals = bool(upper_waist_coef or flat_identity_coef or chunk_coef)
     switch_cuts = getattr(model, "recurrent", False) and model.config.switch_guard
     first_delta = z.new_zeros((z.shape[0], 29), requires_grad=True)
-    with frozen_parameters(model, critic):
-        if actor_graph is not None:
-            output = actor_graph(model, task, policy, critic, provider, start, contexts, config,
-                                 kernels, upper_waist_coef, flat_identity_coef, first_delta)
-        else:
-            output = _actor_rollout(model, task, policy, critic, provider, start, contexts, config,
-                                    kernels, upper_waist_coef, flat_identity_coef, first_delta)
+    value_model = critic if target_critic is None else target_critic
+    v_max = getattr(critic, "v_max", None)
+    if v_max is not None and (target_critic is not None or real_values is not None
+                              or config.real_value_coef or config.critic_huber_delta):
+        raise ValueError("Bounded critic requires online, imagination-only MSE")
+    adaptive_norm = getattr(model.config, "action_value", False) if hasattr(model, "config") else False
+    clip_metrics = {}
+    with frozen_parameters(model, value_model):
+        if audit_segments and config.segment_steps:
+            from .segmented import check_segments
+            clip_metrics.update(check_segments(model, task, policy, value_model, provider, start, contexts, config,
+                                        upper_waist_coef, flat_identity_coef))
+            mark('segment_audit')
+        output = actor_batch(actor_graph, model, task, policy, value_model, provider, start, contexts,
+                             config, kernels, upper_waist_coef, flat_identity_coef, first_delta)
         (objective, upper, identity, consistency, flat_fraction, aux_count, count,
          initial_features, next_features, R, D, valid, time_limits, live, bootstrap, parts, cut, switch, health, anchor_cost) = output
-        auxiliary = upper_waist_coef * upper + flat_identity_coef * identity + chunk_coef * consistency
-        loss = objective + auxiliary if residuals else objective
-        if not all_ranks_have(torch.isfinite(loss.detach()), z.device):
+        auxiliary = upper_waist_coef * upper + chunk_coef * consistency
+        flat_cost = flat_identity_coef * identity
+        loss = objective + auxiliary + flat_cost if residuals else objective
+        rollout_costs = getattr(policy, "rollout_regularization", False)
+        nominal_metrics = {}
+        if nominal_batch is not None:
+            from .v1_loss import nominal_loss
+            nominal, samples, nominal_metrics = nominal_loss(policy.actor, model.sensor, nominal_batch, task.layout)
+            nominal_metrics["nominal/mse"] = nominal.detach()
+            loss = loss + model.config.nominal_coef * nominal
+        finite, empty = all_rank_flags(torch.isfinite(loss.detach()), count == 0)
+        if not finite:
             raise FloatingPointError('Nonfinite compact Actor objective on at least one rank')
         mark('actor_forward')
         actor_optimizer.zero_grad(set_to_none=True)
-        actor_updated = not all_ranks_have(count == 0, z.device)
+        actor_updated = not empty
         if actor_updated:
-            # Actor returns are per start. Auxiliary costs are per live step.
-            distributed_loss = sample_weighted_loss(objective, count)
-            if residuals:
-                distributed_loss = distributed_loss + sample_weighted_loss(auxiliary, aux_count)
+            if config.segment_steps or config.action_clip is not None:
+                distributed_loss, ns = actor_sum(objective, auxiliary, flat_cost, valid, aux_count,
+                                                 flat_fraction, config.segment_steps)
+            elif rollout_costs:
+                distributed_loss = weighted_rollout_loss(
+                    objective, anchor_cost if config.real_residual_coef else None, auxiliary, flat_cost,
+                    count, aux_count, flat_fraction, valid, config.gamma
+                )
+            else:
+                distributed_loss = sample_weighted_loss(objective, count)
+                if residuals:
+                    distributed_loss = distributed_loss + sample_weighted_loss(auxiliary + flat_cost, aux_count)
+            if nominal_batch is not None:
+                distributed_loss = distributed_loss + model.config.nominal_coef * sample_weighted_loss(nominal, samples)
             distributed_loss.backward()
             mark('actor_backward')
             parameters = [p for p in policy.parameters() if p.requires_grad]
             average_gradients(parameters)
+            if config.segment_steps or config.action_clip is not None:
+                world = torch.distributed.get_world_size() if active() else 1
+                torch._foreach_mul_([p.grad for p in parameters if p.grad is not None], world / ns.clamp_min(1))
+                first_delta.grad.div_(ns.clamp_min(1))
+                if config.action_clip is not None:
+                    mark('actor_reduce')
+                    clip_metrics.update(config.action_clip.finish(valid, verify=audit_segments))
+                    mark('action_quantiles')
+            if getattr(model, "v1", False):
+                output_grad = policy.actor.output.weight.grad
+                first_head_norm = output_grad[:29].norm() if output_grad is not None else loss.new_zeros(())
+            if adaptive_norm:
+                clip_metrics["actor_param_grad_peak"] = torch.stack(
+                    [p.grad.abs().amax() for p in parameters if p.grad is not None]).amax()
             norm = torch.nn.utils.clip_grad_norm_(parameters, config.max_grad_norm)
             if not torch.isfinite(norm):
                 raise FloatingPointError('Nonfinite compact Actor gradient')
             torch.nn.utils.clip_grad_value_(parameters, .1)
             first_gradient = first_delta.grad.detach().norm()
             actor_optimizer.step()
+            if config.action_clip is not None:
+                config.action_clip.advance(float(clip_metrics["action_grad/before_p99"]))
+                clip_metrics["action_grad/updates"] = config.action_clip.updates
+                if config.action_clip.fixed:
+                    clip_metrics["action_grad/frozen"] = config.action_clip.frozen
         else:
             norm = first_gradient = loss.detach().new_zeros(())
         mark('actor_optimizer')
@@ -392,13 +569,37 @@ def compact_actor_critic_update(model,task,policy,critic,provider,start,contexts
         # Normalize valid start states and usable next states, excluding failures
         # and completed clips. Time-limit next states are valid bootstraps.
         next_usable = valid & (D.detach() < .5)
-        critic.norm.update(torch.cat((X[0][valid[0]], X[1:][next_usable]), dim=0))
+        imagined = torch.cat((X[0][valid[0]], X[1:][next_usable]), dim=0)
+        if not adaptive_norm:
+            critic.norm.update(imagined)
         critic_cut = time_limits | switch if switch_cuts else time_limits
-        values = critic(X)
-        targets = valid_prefix_returns(R.detach(), D.detach(), values, valid, critic_cut, config.gamma, config.lam)
-        td_error = torch.where(valid, targets - values[:-1], 0.)
+        raw = value_model(X)
+        values, targets = critic_targets(R, D, raw, valid, critic_cut, config, v_max)
+        td_error = torch.where(valid, targets - raw[:-1], 0.)
+        if v_max is not None:
+            clip_metrics.update(critic_bound_metrics(raw, valid, D, critic_cut, v_max))
         inputs, labels = X[:-1].flatten(0, 1), targets.flatten()
         critic_mask = valid.flatten()
+        if adaptive_norm:
+            from .critic import feature_drift, migrate_statistics
+
+            probe = X[0][:128]
+            old_value = critic(probe)
+            rows = imagined
+            if real_values is not None:
+                real = real_values[0][real_values[2]]
+                rows = torch.cat((imagined, real))
+            clip_metrics.update(migrate_statistics(critic, target_critic, rows))
+            moved = critic(probe)
+            clip_metrics["norm/migration_mae"] = (moved - old_value).abs().mean()
+            old_weight = critic.net[0].weight.clone()
+            if audit_segments:
+                if real_values is not None:
+                    clip_metrics.update(feature_drift(critic.norm, real, "real"))
+                clip_metrics.update(feature_drift(critic.norm, imagined, "imagined"))
+        if v_max is not None:
+            # Normalization is fixed for all epochs after migration.
+            inputs = critic.norm(inputs)
     value_losses = []
     real_metrics = {}
     pieces = min(config.critic_minibatches, len(labels))
@@ -413,24 +614,46 @@ def compact_actor_critic_update(model,task,policy,critic,provider,start,contexts
     for _ in range(config.critic_epochs):
         order=torch.randperm(len(labels),device=z.device)
         if real_values is not None:
-            # Reuse the random permutation to avoid shifting the simulator RNG stream.
-            real_parts = torch.tensor_split(order[order < len(ry)], pieces)
-        for part, ids in enumerate(torch.tensor_split(order, pieces)):
+            if real_rng is not None:
+                real_order = torch.randperm(len(ry), device=z.device, generator=real_rng)
+            else:
+                real_order = order[order < len(ry)]
+            real_parts = torch.tensor_split(real_order, pieces)
+        partitions = torch.tensor_split(order, pieces)
+        if v_max is not None:
+            # Targets and masks stay fixed for an epoch. Reduce all minibatch
+            # counts once, keeping the exact permutation and Adam step order.
+            counts = torch.stack([critic_mask[ids].sum() for ids in partitions])
+            skip, weights = minibatch_weights(counts)
+        for part, ids in enumerate(partitions):
             keep = critic_mask[ids]
-            count = keep.sum()
-            if all_ranks_have(count == 0, z.device):
-                continue
-            error = critic_regression(critic(inputs[ids]) - labels[ids], config.critic_huber_delta)
+            if v_max is not None:
+                if skip[part]:
+                    continue
+                count = counts[part]
+            else:
+                count = keep.sum()
+                empty = count == 0
+                if real_values is not None and target_critic is not None:
+                    n_real = global_sum(rm[real_parts[part]].sum())
+                    empty = empty & (n_real == 0)
+                if all_ranks_have(empty, z.device):
+                    continue
+            prediction = critic.from_normalized(inputs[ids]) if v_max is not None else critic(inputs[ids])
+            error = critic_regression(prediction - labels[ids], config.critic_huber_delta)
             value_loss = select_lanes(keep, error, 0.).sum() / count.clamp_min(1)
             critic_optimizer.zero_grad(set_to_none=True)
-            combined = sample_weighted_loss(value_loss, count)
+            combined = value_loss * weights[part] if v_max is not None else sample_weighted_loss(value_loss, count)
             if real_values is not None:
                 idx = real_parts[part]
                 mask = rm[idx]
                 n = mask.sum()
                 real_error = critic_regression(critic(rx[idx]) - ry[idx], config.critic_huber_delta)
                 real_loss = torch.where(mask, real_error, 0.).sum()/n.clamp_min(1)
-                combined = (combined + config.real_value_coef * sample_weighted_loss(real_loss, n)) / (1. + config.real_value_coef)
+                alpha = config.real_value_coef
+                if target_critic is not None:
+                    alpha = alpha * (n_real > 0).float()
+                combined = (combined + alpha * sample_weighted_loss(real_loss, n)) / (1. + alpha)
             combined.backward()
             average_gradients(critic.parameters())
             value_norm = torch.nn.utils.clip_grad_norm_(critic.parameters(), config.max_grad_norm)
@@ -438,19 +661,36 @@ def compact_actor_critic_update(model,task,policy,critic,provider,start,contexts
                 raise FloatingPointError('Nonfinite compact Critic gradient')
             critic_optimizer.step()
             value_losses.append(value_loss.detach())
+    if target_critic is not None and value_losses:
+        from .calibration import update_target
+        update_target(critic, target_critic)
+    if adaptive_norm:
+        with torch.no_grad():
+            clip_metrics["norm/optimizer_mae"] = (critic(probe) - moved).abs().mean()
+            clip_metrics["norm/weight_update"] = (critic.net[0].weight - old_weight).norm()
     mark('critic_updates')
     n_valid = valid.sum().clamp_min(1)
     result = {'actor_updated': actor_updated, 'actor_loss': loss.detach(), 'critic_loss': torch.stack(value_losses).mean() if value_losses else loss.detach().new_zeros(()),
               'actor_grad_norm': norm.detach(), 'first_action_grad_norm': first_gradient,
               'mean_survival': live.float().mean(), 'mean_imagined_reward': R.detach().sum() / n_valid,
               'critic_samples': valid.sum(), 'imagined_valid_fraction': valid.float().mean()}
+    if v_max is not None:
+        result["critic/updates"] = len(value_losses)
+    anchor_cost = anchor_cost.detach()
+    result.update(clip_metrics)
     result.update(real_metrics)
+    result.update(nominal_metrics)
     if residuals:
         result['actor_upper_waist_cost'] = upper_waist_coef * upper.detach()
         result['actor_flat_identity_cost'] = flat_identity_coef * identity.detach()
         result['actor_return'] = anchor_cost - objective.detach()
         if flat_identity_coef:
             result['actor_flat_fraction'] = flat_fraction
+    if getattr(model, "v1", False):
+        reg = torch.where(valid, health[..., 11], 0.).sum() / n_valid
+        if not policy.actor.absolute:
+            result["actor_trajectory_cost"] = reg
+        result["actor_return"] = anchor_cost + reg - objective.detach()
     if getattr(model, "recurrent", False):
         if config.adaptive_value or config.preimpact_coef:
             prefix = valid & torch.cat((torch.ones_like(valid[:1]), (~bootstrap[:-1]).cumprod(0).bool()))
@@ -482,15 +722,57 @@ def compact_actor_critic_update(model,task,policy,critic,provider,start,contexts
         result["guard/anti_shake_peak"] = penalties[:, 1].amax()
         result["imagination_trace"] = torch.cat((peaks, health[..., 4:6].sum(1),
             td_error.abs().amax(1, keepdim=True), penalties), -1)
-        result["actor_real_residual_cost"] = anchor_cost
-        result["actor_chunk_cost"] = chunk_coef * consistency.detach()
-        result["actor_chunk_mse"] = consistency.detach()
-        result["actor_chunk_length"] = policy.actor.chunk_size
+        if config.control_cost_coef:
+            result["imagined/control_cost"] = health[..., 13].sum() / n_valid
+            result["imagined/physical_reward"] = (R.sum() + health[..., 13].sum()) / n_valid
+        elif rollout_costs:
+            result["actor_rollout_residual_cost"] = anchor_cost
+        else:
+            result["actor_real_residual_cost"] = anchor_cost
+        if getattr(model, "v1", False) and policy.actor.chunk_size == 1:
+            full_return = result["actor_return"]
+            if config.segment_steps:
+                result.update(segment_metrics(R, D, values, valid, time_limits, config.gamma))
+                full = valid_prefix_returns(R, D, values, valid, time_limits, config.gamma, 1.)[0]
+                full_return = torch.where(valid[0], full, 0.).sum() / valid[0].sum().clamp_min(1)
+                result["actor_full_return"] = full_return
+            if adaptive_norm:
+                n = valid[0].sum().clamp_min(1)
+                refused = valid[:-1] & ~valid[1:] & (D[:-1] < .5) & ~time_limits[:-1]
+                result["actor_rejected_tail_fraction"] = refused.sum() / n
+                for h in (8, 16, 32):
+                    part = valid_prefix_returns(R[:h], D[:h], values[:h+1], valid[:h], time_limits[:h], config.gamma, 1.)[0]
+                    total = torch.where(valid[0], part, 0.).sum() / n
+                    stats = actor_prefix_stats(R[:h], D[:h], valid[:h], bootstrap[:h], config.gamma, total)
+                    result.update({f"prefix/h{h}/{k}": v for k, v in stats.items()})
+            result.update(actor_prefix_stats(R, D, valid, bootstrap, config.gamma, full_return))
+            for t in (0, 8, 16, 31):
+                if t < len(valid):
+                    level = torch.where(valid[t], health[t, :, 12], 0.)
+                    result[f"imagined/residual_abs_t{t}"] = level.sum() / valid[t].sum().clamp_min(1)
+            if v_max is not None and len(valid) == 32:
+                # Compare the same surviving starts at both ends.
+                survivors = valid[-1]
+                first = torch.where(survivors, health[0, :, 12], 0.).sum()
+                end = torch.where(survivors, health[-1, :, 12], 0.).sum()
+                result["imagined/residual_t31_over_t0"] = end / first.clamp_min(1.e-8)
+                result["imagined/residual_paired_starts"] = survivors.sum()
+        else:
+            result["actor_chunk_cost"] = chunk_coef * consistency.detach()
+            result["actor_chunk_mse"] = consistency.detach()
+            if getattr(model, "v1", False):
+                result[f"chunk/{policy.consistency_target}_mse"] = consistency.detach()
+            result["actor_chunk_length"] = policy.actor.chunk_size
         if actor_updated:
             weight = policy.actor.output.weight.grad
-            if weight is not None:
+            if weight is not None and len(weight) > 29:
                 result["actor_tail_grad_norm"] = weight[29:].norm()
-            if policy.feedback:
+            if getattr(model, "v1", False):
+                result["actor_first_grad_norm"] = first_head_norm
+            if getattr(model, "v1", False) and not policy.actor.absolute:
+                for i, key in enumerate(("fallback", "clip_fraction", "gradient_norm"), 8):
+                    result["correction/" + key] = torch.where(valid, health[..., i], 0.).sum() / n_valid
+            elif policy.feedback:
                 result["film_grad_norm"] = torch.stack([p.grad.norm() for p in policy.actor.film.parameters()
                                                         if p.grad is not None]).norm()
     if start.initial_contact is not None:

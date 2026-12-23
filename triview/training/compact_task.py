@@ -182,11 +182,15 @@ class TrackingTask(nn.Module):
     def contact_geometry(self, state):
         return self._contact_geometry(self.analytic.kinematics.contact_frames(state))
 
+    def contact_witnesses(self, state, xi, samples, radii):
+        bodies, frames = self.analytic.kinematics.bodies_and_contact(state, self.physics.com(xi))
+        contacts = self.grounded_terrain.mesh.contacts(frames, samples, radii)
+        return bodies, frames, contacts
+
     def mesh_frame(self, state, xi):
         from triview.rssm.mechanics import MeshFrame
         terrain = self.grounded_terrain
-        bodies, frames = self.analytic.kinematics.bodies_and_contact(state, self.physics.com(xi))
-        contacts = terrain.mesh.contacts(frames, terrain.side_samples, terrain.side_radii)
+        bodies, frames, contacts = self.contact_witnesses(state, xi, terrain.side_samples, terrain.side_radii)
         # Empty manifolds are valid in flight. Endpoints outside the scene
         # are rejected separately by the torso scan during actor imagination.
         valid = torch.isfinite(contacts.gap).flatten(1).all(-1)
@@ -224,6 +228,8 @@ class TrackingTask(nn.Module):
         s=dict(s);s.setdefault('critic_frame','legacy_raw_world')
         if s!=self.get_extra_state():raise ValueError('Compact task contract differs')
     def bodies(self,state,xi):return self.analytic.kinematics(state,self.physics.com(xi))
+    def body_pose(self, state):
+        return self.analytic.kinematics.body_pose(state)
     def fields(self,context,memory,xi):
         c=self.layout.context(context);m=self.layout.memory(memory)
         return {'reference_anchor':c['reference_bodies'][...,0,:],'reference_bodies':c['reference_bodies'],
@@ -244,7 +250,7 @@ class TrackingTask(nn.Module):
             anchor=torch.sigmoid((gravity_error-cfg.anchor_gravity_limit)/cfg.soft_width)
             d=with_gradient(d,1-(1-orientation)*(1-anchor)*(1-stall))
         return d,path,summary
-    def step(self,model,prediction,context,memory,xi,action,residual,*,smooth=True,bodies=None,source_rotation=None):
+    def step(self,model,prediction,context,memory,xi,action,residual,*,smooth=True,bodies=None,source_rotation=None,imagined=False):
         c=self.layout.context(context);m=self.layout.memory(memory)
         bodies=self.bodies(prediction.state,xi) if bodies is None else bodies
         failure,path,_=self.failure(prediction.state,context,memory,smooth=smooth)
@@ -263,8 +269,11 @@ class TrackingTask(nn.Module):
         physical_sensors = prediction.physical if prediction.normal_contact_force is not None else prediction.physical[..., 6:]
         peak_contacts = physical_sensors[..., :self.undesired_contact_count]
         ankle_acceleration = physical_sensors[..., self.undesired_contact_count:]
+        options = {}
+        if imagined:
+            options["stumble_weight"] = prediction.substep_contact[..., -1].detach()
         physical=self.physics_rewards(bodies,self.analytic.foot_indices,foot_forces,peak_contacts,
-                                      ankle_acceleration,c['terrain'],smooth=smooth)
+                                      ankle_acceleration,c['terrain'],smooth=smooth,**options)
         unsupported_sole = None
         if prediction.load_logits is not None:
             feet = indices_like(action, self.analytic.foot_indices)
@@ -305,7 +314,7 @@ class TrackingTask(nn.Module):
         components=torch.cat((analytic,physical,terrain),-1)[...,indices_like(action, (names.index(name) for name in self.analytic_names))]
         return CompactTaskOutput(components.sum(-1),components,failure,self.layout.pack_memory(following),
                                  events.contact,events.contact_logits,foot_timers.flatten(-2),bodies,unsupported_sole,timeout,clip_end)
-    def critic_features(self,state,z,context,memory,xi,provider,*,bodies=None):
+    def critic_features(self,state,z,context,memory,xi,provider,*,bodies=None,detach_history=False):
         c=self.layout.context(context);m=self.layout.memory(memory)
         bodies=self.bodies(state,xi) if bodies is None else bodies
         R=state.rotation.transpose(-1,-2)
@@ -326,7 +335,11 @@ class TrackingTask(nn.Module):
         dr=ref[...,1:,:]-ref[...,:-1,:];dx=robot[...,1:,:]-robot[...,:-1,:];length=dr.norm(dim=-1)
         dref=length.sum(-1);drobot=(dx*dr/length.clamp_min(1e-6)[...,None]).sum((-1,-2))
         summary=torch.stack((drobot/dref.clamp_min(1e-6),dref,drobot,p[...,404]/101,p[...,405]/38,(p[...,404]>=101).to(p)),-1)
-        small=torch.cat((m['previous_action'],m['previous_residual'],m['sidecar'].flatten(-2),m['foot_timers'].flatten(-2),m['episode_clock']/1000.,summary),-1)
+        previous, residual = m['previous_action'], m['previous_residual']
+        if detach_history:
+            # Local to the value readout. The next dynamics and reward still use live memory.
+            previous, residual = previous.detach(), residual.detach()
+        small=torch.cat((previous,residual,m['sidecar'].flatten(-2),m['foot_timers'].flatten(-2),m['episode_clock']/1000.,summary),-1)
         goal=provider.motion_reference(state,context,add_noise=False).flatten(-2)
         return torch.cat((invariant_features(state),error,qref-state.joint_position,root,ori,z.flatten(-3),
                           self.physics.normalize(xi),small,goal),-1)

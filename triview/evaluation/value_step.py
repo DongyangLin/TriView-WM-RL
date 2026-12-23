@@ -1,0 +1,163 @@
+"""Optional v1.12/v1.13 action-only PyTorch correction with a fixed replay calibration."""
+
+import math
+from dataclasses import asdict
+
+import torch
+from torch import nn
+
+from triview.rssm.model import Belief
+from triview.training.action_value import Costs, score
+
+
+@torch.inference_mode(False)
+@torch.enable_grad()
+def derivative(sensor, belief, command, action, costs, history):
+    # Handles controller calls made under an outer inference_mode as well.
+    def leaf(x):
+        return x.clone() if x.is_inference() else x.detach()
+
+    a = leaf(action).requires_grad_()
+    q = score(sensor, Belief(*map(leaf, belief)), leaf(command), a, costs, tuple(map(leaf, history)))
+    return q.detach(), torch.autograd.grad(q.sum(), a)[0]
+
+
+def proposed_delta(g, reference, *, fixed=False, limit=0.01):
+    rms = g.float().square().mean(-1, keepdim=True).sqrt()
+    denom = rms if fixed else rms.clamp_min(reference)
+    valid = (rms > 1.0e-8) & torch.isfinite(rms)
+    if not math.isfinite(reference) or reference <= 1.0e-8:
+        return torch.zeros_like(g)
+    return torch.where(valid, limit * (g / denom.clamp_min(1.0e-8)), 0.0)
+
+
+@torch.no_grad()
+def improve(sensor, belief, command, action, costs, history, reset, reference, *, fixed=False, check=True):
+    before, grad = derivative(sensor, belief, command, action, costs, history)
+    delta = proposed_delta(grad, reference, fixed=fixed)
+    after = score(sensor, belief, command, action + delta, costs, history)
+    gain = after - before
+    ok = ~reset & torch.isfinite(gain) & (delta.abs().sum(-1) > 0)
+    if check:
+        ok &= gain > 0
+    applied = torch.where(ok[:, None], delta, 0.0)
+    metrics = torch.stack((ok.float(), torch.where(ok, gain, 0.0), applied.square().mean(-1).sqrt()), -1)
+    return action + applied, metrics
+
+
+class ValueController(nn.Module):
+    def __init__(self, controller, costs, reference, *, fixed=False, check=True):
+        super().__init__()
+        self.controller = controller.requires_grad_(False).eval()
+        self.costs, self.reference = costs, float(reference)
+        self.fixed, self.check = fixed, check
+
+    @property
+    def sensor(self):
+        return self.controller.sensor
+
+    def initial(self, n):
+        return self.controller.initial(n)
+
+    def settings(self):
+        return dict(
+            policy_action="sensor_value_ascent",
+            value_ref=self.reference,
+            value_rms_limit=0.01,
+            value_fixed=self.fixed,
+            value_check=self.check,
+            value_costs=str(asdict(self.costs)),
+            value_gate="sensor_horizontal_speed",
+            value_calibration="ordinary_replay_p90_seed1242",
+        )
+
+    @torch.no_grad()
+    def forward(
+        self, h, z, history, base, last, frames, executed, reset, observation, depth, reference, fresh, delay
+    ):
+        action, *cache = self.controller(
+            h, z, history, base, last, frames, executed, reset, observation, depth, reference, fresh, delay
+        )
+        belief = Belief(*cache[:2])
+        fixed = (cache[3], executed, cache[4], self.costs.gate(self.sensor, belief))
+        updated, self.metrics = improve(
+            self.sensor,
+            belief,
+            reference,
+            action,
+            self.costs,
+            fixed,
+            reset,
+            self.reference,
+            fixed=self.fixed,
+            check=self.check,
+        )
+        return (updated, *cache)
+
+
+@torch.no_grad()
+def calibrate(saved, controller, limit=1024):
+    """Deterministic sample of ordinary replay, disjoint from Newton test episodes."""
+    from triview.rssm.replay import DepthReplay
+    from triview.training.compact_contract import CompactLayout
+    from triview.training.compact_replay import CompactReplayConfig
+
+    meta = saved["metadata"]
+    if meta["runner_version"] not in (12, 13):
+        raise ValueError("Value correction requires a v1.12/v1.13 checkpoint")
+    costs = Costs.from_metadata(meta)
+    layout = CompactLayout(**meta["layout"])
+    state = saved["replay"]
+    replay = DepthReplay(
+        CompactReplayConfig(**dict(state["config"], device="cpu")), schema_id=state["schema_id"]
+    )
+    replay.load_state_dict(state)
+    return replay_reference(replay, controller.sensor, controller.policy, layout, costs, limit)
+
+
+@torch.no_grad()
+def replay_reference(replay, sensor, policy, layout, costs, limit=1024):
+    from triview.training.physical_rollout import initial_belief
+
+    device = sensor.scale.device
+    data = replay.data
+    lanes = replay.group_ids[1]
+    times = torch.arange(replay.size, device=lanes.device)
+    physical = (times + replay.ptr - replay.size) % replay.config.steps
+    rows, col = (
+        data["valid"][physical[:, None], lanes] & (data["episode_step"][physical[:, None], lanes] > 0)
+    ).nonzero(as_tuple=True)
+    draw = torch.randperm(len(rows), generator=torch.Generator().manual_seed(1242))[:limit]
+    values = []
+    for i in draw.split(128):
+        if not len(i):
+            continue
+        t, e = rows[i], lanes[col[i]]
+        index_t = physical[t]
+        prefix, _ = replay.filter_prefix(t, e, device)
+        obs = initial_belief(sensor, prefix)
+        b = Belief(*obs[:2])
+        cmd = data["task_command"][index_t, e].to(device)
+        mem = layout.memory(data["memory"][index_t, e].to(device))
+        age = torch.arange(9, -1, -1, device=device)
+        index = prefix[0].shape[1] - 1 - torch.minimum(age, prefix[2][:, -1, None])
+        history = prefix[0].gather(1, index[..., None].expand(-1, -1, 93))
+        dec = policy(history, cmd, sensor, obs, mem["previous_residual"], None)
+        args = (dec.base_action, mem["previous_action"], mem["previous_residual"], costs.gate(sensor, b))
+        q, g = derivative(sensor, b, cmd, dec.action, costs, args)
+        rms = g.square().mean(-1).sqrt()
+        ok = torch.isfinite(q) & torch.isfinite(rms) & (rms > 1.0e-8)
+        ok &= prefix[2][:, -1] >= data["episode_step"][index_t, e].to(device).clamp_max(9)
+        values.append(rms[ok])
+    pool = torch.cat(values) if values else torch.empty(0)
+    return float(torch.quantile(pool, 0.90)) if len(pool) else 0.0
+
+
+def corrected(saved, controller, *, fixed=False, check=True):
+    return ValueController(
+        controller,
+        Costs.from_metadata(saved["metadata"]),
+        calibrate(saved, controller),
+        fixed=fixed,
+        check=check,
+    )

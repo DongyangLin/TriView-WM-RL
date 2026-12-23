@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """A single action-conditioned RSSM with three inference distributions.
 
-SensorRSSM is the entire deployable model. The training-only wrapper attaches
-one privileged inference network and a constrained rigid-body decoder. Neither
-module caches state. In particular a candidate can never overwrite the filter.
+BeliefFilter is shared by the legacy FiLM and V1 sensor models. Each training
+wrapper attaches privileged inference and its own physical decoders. No module
+caches state, so candidate rollouts cannot overwrite the filter.
 """
 from dataclasses import asdict, dataclass
 from typing import NamedTuple
@@ -165,8 +165,8 @@ def pack_sensor(proprio, depth):
     return torch.cat((proprio, torch.where(depth > 0.0, depth.clamp(0.1, 2.5), 2.5)), -1)
 
 
-class SensorRSSM(nn.Module):
-    """Small posterior, prior and one shared recurrent transition/force decoder."""
+class BeliefFilter(nn.Module):
+    """Shared posterior, prior and action-conditioned recurrent transition."""
 
     def __init__(self, cfg):
         super().__init__()
@@ -176,12 +176,6 @@ class SensorRSSM(nn.Module):
         self.prior_head = _head(h, h, 2 * z)
         self.posterior_head = _head(h + SENSOR_DIM, h, 2 * z)
         self.transition = nn.GRUCell(z + 29, h)
-        load_dim = 2 * 4 * (8 if cfg.surface_normals else 9) if cfg.direct_wrench else LOAD_DIM
-        self.load_head = _head(h, h, load_dim)
-        # The sensor estimate goes through the SAME load coefficients as J^T W.
-        # This readout learns the low-dimensional marginal without mesh input.
-        self.readout = _head(load_dim, 64, FORCE_DIM)
-        self.observation = _head(h, h, SENSOR_DIM - 29)
         scale = [3.0] * 3 + [1.0] * 29 + [8.0] * 29 + [3.0] * 29 + [1.0] * 3 + [2.5] * (SENSOR_DIM - 93)
         self.register_buffer('scale', torch.tensor(scale))
 
@@ -206,14 +200,31 @@ class SensorRSSM(nn.Module):
         h = self.advance(belief, executed)
         return torch.where(reset[:, None], 0.0, h)
 
-    def burn_in(self, sensor_history, executed, steps):
-        """Filter a real prefix, skipping replay's repeated frame-zero padding."""
-        h = self.initial(sensor_history)
-        for t in range(sensor_history.shape[1] - 1):
-            q = self.posterior(h, sensor_history[:, t])
-            update = self.advance(Belief(h, q.mean), executed[:, t])
-            h = torch.where((steps[:, t + 1] > steps[:, t])[:, None], update, h)
+    def burn_in(self, sensor_history, executed, steps, initial=None):
+        """Recover pre-observation memory. Only the last nine transitions carry WM gradients."""
+        h = self.initial(sensor_history) if initial is None else initial.detach()
+        length = sensor_history.shape[1] - 1
+        grad = torch.is_grad_enabled()
+        for t in range(length):
+            with torch.set_grad_enabled(grad and t >= length - 9):
+                q = self.posterior(h, sensor_history[:, t])
+                update = self.advance(Belief(h, q.mean), executed[:, t])
+                h = torch.where((steps[:, t + 1] > steps[:, t])[:, None], update, h)
         return h
+
+
+class SensorRSSM(BeliefFilter):
+    """Legacy deployable force readout for FiLM."""
+
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        h = cfg.memory_dim
+        load_dim = 2 * 4 * (8 if cfg.surface_normals else 9) if cfg.direct_wrench else LOAD_DIM
+        self.load_head = _head(h, h, load_dim)
+        # The sensor estimate goes through the SAME load coefficients as J^T W.
+        # This readout learns the low-dimensional marginal without mesh input.
+        self.readout = _head(load_dim, 64, FORCE_DIM)
+        self.observation = _head(h, h, SENSOR_DIM - 29)
 
     def forecast(self, memory):
         return self.readout(self.load_head(memory))

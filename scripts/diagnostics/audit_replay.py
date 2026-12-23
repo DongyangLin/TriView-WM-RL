@@ -97,7 +97,7 @@ def build(saved, args):
     cfg, source = original_sonic_robot_cfg(args.sonic_root, args.cache)
     if hashlib.sha256(args.sonic_base.read_bytes()).hexdigest() != meta['sonic_sha256']:
         raise ValueError("SONIC checkpoint mismatch")
-    scene = make_native_scene_cfg(cfg, num_envs=args.batch, full_terrain=True)
+    scene = make_native_scene_cfg(cfg, num_envs=args.batch, full_terrain=not getattr(args, "small_terrain", False))
     query = mesh_query(scene.terrain.terrain_generator, meta['scene_fingerprint'], args.mesh)
     _, joints, bodies = state['analytic.kinematics._extra_state']
     kin = DifferentiableKinematics(source['urdf'], joints, bodies)
@@ -139,6 +139,29 @@ def build(saved, args):
     task.physics_rewards = PhysicsRewardModel(manager, .02, tuple(terrain.sub_terrains))
     sensor_dim = saved['replay']['config']['physical_sensor_dim']
     task.undesired_contact_count = sensor_dim-6-sum('ankle' in name for name in joints)
+    if meta.get("lineage") == "triview_v1":
+        from scripts.export import load_controller
+        from triview.rssm.decoders import KinematicRSSM, V1Config
+
+        from triview.training.observation_noise import ObservationNoise
+
+        noise = meta["training_contract"]["noise"]
+        task.observation_noise = ObservationNoise(
+            noise["PolicyCfg"], noise["MotionRefG1Cfg"]["motion_anchor_ori_b_mf_nonflat"]
+        )
+        model = KinematicRSSM(V1Config(**meta["dynamics_config"]))
+        if model.config.student_depth:
+            from triview.sim.terrain.student_depth import StudentDepth
+            task.grounded_terrain.student = StudentDepth(task.grounded_terrain.mesh, bodies, source["urdf"])
+        model.load_state_dict(saved["modules"]["world_model"], strict=True)
+        policy = load_controller(saved, args.sonic_base).policy
+        config = meta["config"]
+        policy.set_feedback(
+            config.get("train_correction", "physical") == "physical"
+            and saved["iteration"] > config["wm_only_iters"] + config["correction_delay"]
+        )
+        policy.actor.requires_grad_(True)
+        return task, model, policy
     adapter = NS(task=task, physics=physics, sensor_dim=sensor_dim, env=env,
                  physics_reader=NS(fixed_joints=motor, nominal_inertia=inertia))
     model, policy = build_triview_modules(adapter, args.sonic_base, TriViewTrainingConfig())
@@ -160,9 +183,24 @@ def contexts(saved, task, window, horizon):
 
 @torch.no_grad()
 def load_replay(saved, task, args):
-    rows = min(saved['replay']['size'], max(args.window+15, 32))
+    history = 32 if saved["replay"]["config"].get("rssm_dim") else 15
+    rows = min(saved['replay']['size'], max(args.window + history, 32))
     count = min(saved['replay']['config']['num_envs'], max(2*args.batch, 16))
     cfg = CompactReplayConfig(**(saved['replay']['config'] | dict(device='cpu', steps=rows, num_envs=count)))
+    if saved["metadata"].get("lineage") == "triview_v1":
+        from triview.rssm.replay import V1Replay
+
+        if saved["metadata"]["runner_version"] in (10, 11, 12, 13):
+            from triview.rssm.replay import DepthReplay
+            cfg = CompactReplayConfig(**(saved["replay"]["config"] | dict(device="cpu")))
+            replay = DepthReplay(cfg, schema_id=saved["replay"]["schema_id"])
+            replay.load_state_dict(saved["replay"])
+            return replay
+        replay = V1Replay(cfg, schema_id=saved["replay"]["schema_id"])
+        for key, storage in replay.data.items():
+            storage.copy_(saved["replay"]["data"][key][-rows:, :count])
+        replay.size = rows
+        return replay
     replay = RSSMReplay(cfg, schema_id='offline_triview_reconstructed')
     source = saved['replay']['data']
     ids = torch.randperm(source['valid'].shape[1])[:count]

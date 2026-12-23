@@ -116,6 +116,28 @@ def test_tensorboard_common_tags_and_wm_namespace(tmp_path):
     assert event.Scalars("Episode_Reward/tracking")[0].value == scalars["Episode_Reward/tracking"]
 
 
+def test_scalar_batch_matches_tensorboard_values_steps_and_repeated_tags(tmp_path):
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from torch.utils.tensorboard import SummaryWriter
+    from triview.sim.logging.metrics import ScalarBatch
+
+    def read(batch):
+        folder = tmp_path / str(batch)
+        with SummaryWriter(str(folder)) as output:
+            writer = ScalarBatch(output) if batch else output
+            for step in (6000, 6001):
+                writer.add_scalar("loss", torch.tensor(.12345), step)
+                writer.add_scalar("count", 30_720_000, step)
+                writer.add_scalar("enabled", True, step)
+                writer.add_scalar("reward/time", 2.25, step * 3)
+                writer.add_scalar("loss", 1.2, step)
+                writer.flush()
+        events = EventAccumulator(str(folder)).Reload()
+        return {k: [(x.step, x.value) for x in events.Scalars(k)] for k in events.Tags()["scalars"]}
+
+    assert read(True) == read(False)
+
+
 def test_shared_ppo_reward_diagnostics_preserve_finite_masks_and_event_allowlist():
     from triview.sim.logging import diagnostics as module
     class Writer:

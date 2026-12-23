@@ -38,6 +38,7 @@ def _sum_contacts(count: wp.array(dtype=int), a: wp.array(dtype=int), b: wp.arra
         return
     if a[i] < 0 or b[i] < 0:
         return
+    width = result.shape[1]
     n = normal[i]
     if wp.abs(wp.dot(n, n) - 1.0) > 1.e-4:
         n = wp.normalize(n)
@@ -54,7 +55,7 @@ def _sum_contacts(count: wp.array(dtype=int), a: wp.array(dtype=int), b: wp.arra
             if objects:
                 other = b[i] if j == 0 else a[i]
                 key = objects[other]
-                if key < 0 or index // 2 != world[i]:
+                if key < 0 or index // width != world[i]:
                     wp.atomic_add(errors, 0, 1)
                 else:
                     source = 2
@@ -64,15 +65,15 @@ def _sum_contacts(count: wp.array(dtype=int), a: wp.array(dtype=int), b: wp.arra
                         source = 1
                     # Multiple contacts, including simultaneous support and
                     # inter-foot impact, must not overwrite each other's ID.
-                    wp.atomic_or(bits, index // 2, index % 2, step, wp.uint64(1) << wp.uint64(key))
+                    wp.atomic_or(bits, index // width, index % width, step, wp.uint64(1) << wp.uint64(key))
             for k in range(3):
-                wp.atomic_add(result, index // 2, index % 2, step, k, f[k])
-                wp.atomic_add(result, index // 2, index % 2, step, k + 3, m[k])
-                wp.atomic_add(result, index // 2, index % 2, step, k + 6, fn[k])
-                if source >= 0:
-                    wp.atomic_add(split, index // 2, index % 2, step, source*9+k, f[k])
-                    wp.atomic_add(split, index // 2, index % 2, step, source*9+k+3, m[k])
-                    wp.atomic_add(split, index // 2, index % 2, step, source*9+k+6, fn[k])
+                wp.atomic_add(result, index // width, index % width, step, k, f[k])
+                wp.atomic_add(result, index // width, index % width, step, k + 3, m[k])
+                wp.atomic_add(result, index // width, index % width, step, k + 6, fn[k])
+                if split and source >= 0:
+                    wp.atomic_add(split, index // width, index % width, step, source*9+k, f[k])
+                    wp.atomic_add(split, index // width, index % width, step, source*9+k+3, m[k])
+                    wp.atomic_add(split, index // width, index % width, step, source*9+k+6, fn[k])
 
 
 class WrenchRecorder:
@@ -85,15 +86,17 @@ class WrenchRecorder:
         view = env.native_scene.sensors['contact_forces'].contact_view
         rows = wp.to_torch(view._sensing_shape_to_row).long()
         mapping = rows.new_full((env.num_envs, len(view.sensing_indices)//env.num_envs), -1)
-        mapping[:, feet] = torch.arange(env.num_envs*2, device=rows.device).reshape(-1, 2)
+        width = len(feet)
+        mapping[:, feet] = torch.arange(env.num_envs * width, device=rows.device).reshape(-1, width)
         self.slots = torch.where(rows >= 0, mapping.flatten()[rows], -1).int()
         self.inputs = [c.rigid_contact_count, c.rigid_contact_shape0, c.rigid_contact_shape1,
                        c.rigid_contact_normal, c.force, data.contact.pos, data.contact.worldid,
                        data.contact.geom, solver.mjw_model.geom_bodyid, data.xpos, wp.from_torch(self.slots)]
         self.capacity = data.naconmax
-        self.value = torch.zeros(env.num_envs, 2, 4, 9, device=rows.device)
+        self.value = torch.zeros(env.num_envs, width, 4, 9, device=rows.device)
         self.output = wp.from_torch(self.value)
         self.sources = None
+        self.by_source = None
         self.extra = [None]*4
         if contact_sources:
             names, keys = contact_objects(manager.get_model(), env.geometry_query.mesh_prim_path)
@@ -122,16 +125,17 @@ class WrenchRecorder:
         if step == 0:
             self.value.zero_()
             if self.sources:
-                self.by_source.zero_()
                 self.object_bits.zero_()
+            if self.by_source is not None:
+                self.by_source.zero_()
         wp.launch(_sum_contacts, dim=self.capacity, inputs=[*self.inputs, step, self.output, *self.extra],
                   stream=wp.stream_from_torch(torch.cuda.current_stream(self.value.device)))
         s = self.sensor.data
         ref = torch.stack((s.net_total_forces_w, s.net_forces_w), 2).index_select(1, self.feet)
         diff = (self.value[:, :, step].reshape(*ref.shape[:2], 3, 3)[:, :, ::2] - ref).abs()
         self.max_error = torch.maximum(self.max_error, diff.amax((0, 1, 3)))
-        self.samples += ref.shape[0] * 2
-        if self.sources and step == 3:
+        self.samples += ref.shape[0] * ref.shape[1]
+        if self.by_source is not None and step == 3:
             error = (self.by_source.sum(-2)-self.value).abs().view(-1, 3, 3)
             self.max_split_error = torch.maximum(self.max_split_error, error.amax((0, 2)))
             balance = self.by_source[..., 1, :3].sum(1).abs().amax()
@@ -147,3 +151,79 @@ class WrenchRecorder:
             audit.update(max_split_force_error_N=force, max_split_moment_error_Nm=moment,
                          max_split_normal_error_N=normal, max_pair_imbalance_N=float(self.max_pair_error))
         return audit
+
+
+def collision_regions(model, rows, count, collision_flag):
+    """Resolve each sensor row from actual colliders and verify every clone."""
+    shapes = {}
+    by_row = {}
+    for row, body, flags, label in zip(rows, model.shape_body.numpy(), model.shape_flags.numpy(),
+                                       model.shape_label, strict=True):
+        if body < 0 or not flags & collision_flag:
+            continue
+        name = model.body_label[body].rsplit("/", 1)[-1]
+        if row < 0 or by_row.setdefault(row % count, name) != name:
+            raise ValueError(f"Missing or inconsistent contact sensor for {name}")
+        if row < count:
+            shapes.setdefault(name, []).append(label.split(name, 1)[-1])
+    ids = sorted(by_row)
+    names = tuple(by_row[i] for i in ids)
+    if len(set(names)) != len(ids) or set(names) != shapes.keys():
+        raise ValueError("Expected one sensor per colliding link")
+    return ids, names, shapes
+
+
+def allowed_contact_pairs(env):
+    """Resolve G1 self contacts on world zero before constructing the shared decoder."""
+    from newton import ShapeFlags
+    model = env.sim.physics_manager.get_model()
+    shapes = {}
+    width = model.body_count // env.num_envs
+    for i, (body, flags) in enumerate(zip(model.shape_body.numpy(), model.shape_flags.numpy())):
+        if 0 <= body < width and flags & int(ShapeFlags.COLLIDE_SHAPES):
+            shapes.setdefault(model.body_label[body].rsplit("/",1)[-1], []).append(i)
+    excluded = model.shape_collision_filter_pairs_array()
+    pairs = {tuple(row) for row in excluded[excluded[:,0] <= max(max(x) for x in shapes.values())]}
+    def allowed(a, b):
+        choices = {tuple(sorted((i,j))) not in pairs for i in shapes[a] for j in shapes[b]}
+        if len(choices) != 1:
+            raise ValueError("Partial per-shape filter needs explicit capsule correspondence")
+        return choices.pop()
+    from triview.training.kinematics import CONTACT_REGIONS
+
+    slots = []
+    for region in CONTACT_REGIONS:
+        slots.append(allowed(region.link, region.opposite_shank))
+        pair = region.paired_region
+        slots.append(pair is not None and allowed(region.link, CONTACT_REGIONS[pair].link))
+    return tuple(slots)
+
+
+class BodyRecorder(WrenchRecorder):
+    """Use the same solver-time sign, midpoint and moment convention for every collider."""
+    def __init__(self, env, feet, undesired):
+        from newton import ShapeFlags
+
+        model = env.sim.physics_manager.get_model()
+        view = env.native_scene.sensors["contact_forces"].contact_view
+        rows = wp.to_torch(view._sensing_shape_to_row).long()
+        count = len(view.sensing_indices) // env.num_envs
+        ids, self.names, shapes = collision_regions(model, rows.tolist(), count, int(ShapeFlags.COLLIDE_SHAPES))
+        width = len(ids)
+        self.foot_regions = tuple(ids.index(i) for i in feet)
+        self.undesired = tuple(ids.index(i) if i in ids else width for i in undesired)
+        super().__init__(env, ids)
+        names, keys = contact_objects(model, env.geometry_query.mesh_prim_path)
+        self.sources = dict(version=2, regions=self.names, shapes=shapes, object_bits=[*names, "other_static"],
+                            frame="destination_pelvis_heading", origin="substep_link_origin", dt=env.physics_dt)
+        self.object_bits = rows.new_zeros(self.value.shape[:-1])
+        self.errors = self.slots.new_zeros(1)
+        self.extra = [wp.array([k if k >= 0 else len(names) for k in keys], dtype=int,
+                               device=self.inputs[-1].device),
+                      wp.from_torch(self.object_bits, dtype=wp.uint64), None, wp.from_torch(self.errors)]
+
+    def report(self):
+        if self.errors.item():
+            raise RuntimeError("Cross-world contact in Newton body recorder")
+        force, normal = self.max_error.tolist()
+        return dict(body_substeps=self.samples, max_force_error_N=force, max_normal_error_N=normal)

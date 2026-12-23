@@ -109,12 +109,13 @@ class EpisodeMetrics:
         # No repair masks are active during world model training.
 
     def drain(self):
-        values={k:float(torch.stack(v).mean()) for k,v in self.pending.items() if v}
+        means = {k: torch.stack(v).mean() for k, v in self.pending.items() if v}
+        means['Curriculum/terrain_levels'] = self.env.native_scene.terrain.terrain_levels.float().mean()
+        values = dict(zip(means, torch.stack(tuple(means.values())).tolist(), strict=True))
         self.pending.clear()
         if self.reward_buffer:
             values['Train/mean_reward']=sum(self.reward_buffer)/len(self.reward_buffer)
             values['Train/mean_episode_length']=sum(self.length_buffer)/len(self.length_buffer)
-        values['Curriculum/terrain_levels']=float(self.env.native_scene.terrain.terrain_levels.float().mean())
         return values
 
     def state_dict(self):
@@ -171,9 +172,33 @@ def authority_metrics(env):
     return out
 
 
+class ScalarBatch:
+    """Group consecutive TensorBoard scalar events by step, preserving tag order."""
+
+    def __init__(self, writer):
+        from tensorboard.compat.proto.summary_pb2 import Summary
+
+        self.output = writer.file_writer
+        self.summary = Summary()
+        self.step = None
+
+    def add_scalar(self, tag, value, step):
+        if step != self.step:
+            self.flush()
+            self.step = step
+        self.summary.value.add(tag=tag, simple_value=float(value))
+
+    def flush(self):
+        if self.summary.value:
+            self.output.add_summary(self.summary, self.step)
+            self.summary.Clear()
+
+
 def write_training_scalars(writer, env, record, *, world_size):
     """Write TensorBoard metrics and reuse the same values for console output."""
     from .diagnostics import log_reward_diagnostics
+    if getattr(writer, "file_writer", None) is not None:
+        writer = ScalarBatch(writer)
     it=record['iteration'];values=env.telemetry.drain()
     values.update(authority_metrics(env))
     values.update({'Loss/learning_rate':record['lr'],
@@ -198,6 +223,8 @@ def write_training_scalars(writer, env, record, *, world_size):
         for name,scale in zip(env.native_scene['robot'].joint_names,env.action_scale):
             writer.add_scalar('Authority/scale/'+name,float(scale),it)
         env._wm_authority_static_logged=True
+    if isinstance(writer, ScalarBatch):
+        writer.flush()
     return values
 
 

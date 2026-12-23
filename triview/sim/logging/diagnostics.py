@@ -36,32 +36,41 @@ def log_reward_diagnostics(writer, base, it):
             (-1,) + (1,) * (mask.ndim - 1)
         )
 
-    def masked_mean(value: torch.Tensor, mask: torch.Tensor) -> float | None:
+    # Copy all scalar reductions together instead of waiting on CUDA twice per tag.
+    pending = {}
+
+    def queue_mean(tag, value, mask):
         value = value.float()
         mask = mask.to(device=value.device, dtype=value.dtype).clamp(min=0.0)
         finite = torch.isfinite(value) & torch.isfinite(mask)
         mask = torch.where(finite, mask, torch.zeros_like(mask))
         value = torch.where(finite, value, torch.zeros_like(value))
         denom = mask.sum()
-        if float(denom.item()) <= 1e-06:
-            return None
-        return float((value * mask).sum().div(denom).item())
+        mean = (value * mask).sum().div(torch.where(denom > 0, denom, 1.0))
+        pending.setdefault(value.device, []).append((tag, denom, mean))
+
+    def emit():
+        for group in pending.values():
+            tags, masses, means = zip(*group)
+            rows = torch.stack((torch.stack(masses), torch.stack(means)), -1).tolist()
+            for tag, (mass, mean) in zip(tags, rows, strict=True):
+                if mass > 1e-06:
+                    writer.add_scalar(tag, mean, it)
 
     for name, (value, mask) in diagnostics.items():
         is_event = name.startswith("event/")
         metric = name.removeprefix("event/")
         if is_event and (metric.startswith("auth/") or metric not in _EVENT_TB_KEEP):
             continue
-        mean = masked_mean(value, mask)
-        if mean is not None:
-            prefix = "Event" if is_event else "Reward"
-            writer.add_scalar(f"{prefix}/{metric}", mean, it)
+        prefix = "Event" if is_event else "Reward"
+        queue_mean(f"{prefix}/{metric}", value, mask)
     terrain = getattr(getattr(base, "scene", None), "terrain", None)
     terrain_types = getattr(terrain, "terrain_types", None)
     origins = getattr(terrain, "terrain_origins", None)
     generator_cfg = getattr(getattr(terrain, "cfg", None), "terrain_generator", None)
     sub_terrains = getattr(generator_cfg, "sub_terrains", None)
     if terrain_types is None or origins is None or (not sub_terrains):
+        emit()
         return
     num_cols = int(origins.shape[1])
     names = list(sub_terrains.keys())
@@ -91,6 +100,5 @@ def log_reward_diagnostics(writer, base, it):
             group_mask = align_env_group_mask(mask, env_mask)
             if group_mask is None:
                 continue
-            mean = masked_mean(value, group_mask)
-            if mean is not None:
-                writer.add_scalar(f"Reward/Terrain/{terrain_name}/{metric_name}", mean, it)
+            queue_mean(f"Reward/Terrain/{terrain_name}/{metric_name}", value, group_mask)
+    emit()

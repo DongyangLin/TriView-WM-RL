@@ -84,9 +84,28 @@ class TerminationManager:
 
 
 class TriViewEnv:
-    def __init__(self, scene, sim, robot_cfg, fixture_path, *, quaternion_ops, motion_bank=None, training_features=False):
+    reference_type = MotionReference
+
+    def __init__(self, scene, sim, robot_cfg, fixture_path, *, quaternion_ops, motion_bank=None, training_features=False, sonic_stride=0, filter_contacts=False):
         self.native_scene, self.scene, self.sim = scene, SceneView(scene), sim
         self.device, self.num_envs = scene.device, scene["robot"].data.joint_pos.torch.shape[0]
+        self.sonic_stride = sonic_stride
+        self.sonic_only = None
+        if sonic_stride:
+            from triview.sim.rewards.terrain import _terrain_type_names_by_column
+
+            names = _terrain_type_names_by_column(self)
+            flat = [i for i, name in enumerate(names) if name == "flat"]
+            if not flat or self.num_envs < 2:
+                raise ValueError("V8 collection requires flat terrain and two environment groups")
+            terrain = scene.terrain
+            ids = torch.arange(0, self.num_envs, sonic_stride, device=self.device)
+            self.sonic_only = torch.arange(self.num_envs, device=self.device) % sonic_stride == 0
+            # Leave the interleaved training environments on their original terrain columns.
+            columns = terrain.terrain_types.new_tensor(flat)[torch.arange(len(ids), device=self.device) % len(flat)]
+            terrain.terrain_types[ids] = columns
+            terrain.terrain_levels[ids] = 0
+            terrain.env_origins[ids] = terrain.terrain_origins[0, columns]
         self.decimation, self.physics_dt = CONTROL_DECIMATION, PHYSICS_DT
         self.step_dt = self.decimation * self.physics_dt
         self.max_episode_length = 1000
@@ -101,7 +120,7 @@ class TriViewEnv:
         self._reward_height_query = self._spawn_query
         self.geometry_query = SpawnMeshQuery(scene, preserve_misses=True)
         self.terrain_contact_filter = None
-        if training_features:
+        if training_features or filter_contacts:
             from triview.sim.backend.contact_filter import TerrainContactFilter
 
             manager = sim.physics_manager
@@ -112,7 +131,7 @@ class TriViewEnv:
             self.terrain_contact_filter.install(manager._collision_pipeline)
         sample = motion_bank.sample(self.num_envs, self.max_episode_length) if motion_bank is not None else None
         target, _, initialization = initialize_from_reference(scene, sim, fixture_path, height_query=self._spawn_query, sample=sample)
-        self.reference = MotionReference(scene, sim, fixture_path, initialization, quaternion_ops=quaternion_ops, motion_bank=motion_bank)
+        self.reference = self.reference_type(scene, sim, fixture_path, initialization, quaternion_ops=quaternion_ops, motion_bank=motion_bank)
         self.reference._env = self
         self.command_manager = SimpleNamespace(get_term=lambda name: self.reference if name == "motion" else None)
         self.action_manager = SimpleNamespace(action=torch.zeros_like(target), prev_action=torch.zeros_like(target))
@@ -182,8 +201,9 @@ class TriViewEnv:
         self.telemetry.clear(ids)
         if curriculum and self.training_features:
             from triview.sim.task.curriculum import terrain_levels_motion_horizon
-            terrain_levels_motion_horizon(self,ids)  # Easy replay is disabled by default.
-            self.curriculum_updates += ids.numel()
+            curriculum_ids = ids if self.sonic_only is None else ids[~self.sonic_only[ids]]
+            terrain_levels_motion_horizon(self, curriculum_ids)
+            self.curriculum_updates += curriculum_ids.numel()
         if self.dr is not None:self.dr.reset_offsets(ids)
         sample = self.motion_bank.sample(ids.numel(), self.max_episode_length) if self.motion_bank is not None else None
         target, _, info = initialize_from_reference(self.native_scene, self.sim, self.fixture_path,
@@ -214,6 +234,10 @@ class TriViewEnv:
             raise ValueError("Curriculum checkpoint environment count differs")
         if (levels<0).any() or (levels>=terrain.max_terrain_level).any():
             raise ValueError("Curriculum checkpoint terrain level invalid")
+        if self.sonic_only is not None:
+            fixed = self.sonic_only
+            if levels[fixed].any() or not torch.equal(types[fixed], terrain.terrain_types[fixed]):
+                raise ValueError("Pure SONIC terrain assignment differs from checkpoint")
         terrain.terrain_levels.copy_(levels)
         terrain.terrain_types.copy_(types)
         terrain.env_origins.copy_(terrain.terrain_origins[levels,types])
@@ -238,7 +262,8 @@ class TriViewEnv:
         return True
 
     @torch.no_grad()
-    def step(self, action):
+    def step_physics(self, action):
+        """Apply one control step and determine terminations before rewards or automatic resets."""
         if self.motion_bank is not None and self.motion_bank.generation != self._motion_generation:
             raise RuntimeError("Motion subset changed under live environments; recreate environment/collector before stepping")
         if action.shape != self.action_manager.action.shape:
@@ -268,6 +293,10 @@ class TriViewEnv:
             self._wm_numerical_invalid |= ~(torch.isfinite(value) & (value.abs()<=limit)).flatten(1).all(-1)
         self.termination_manager.compute()
         self.termination_manager.terminated |= self._wm_numerical_invalid
+
+    @torch.no_grad()
+    def step(self, action):
+        self.step_physics(action)
         reward = self.reward_manager.compute(self.step_dt)
         terminated = self.termination_manager.terminated.clone()
         timeout = self.termination_manager.time_outs.clone()

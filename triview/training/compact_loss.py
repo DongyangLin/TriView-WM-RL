@@ -34,11 +34,21 @@ class CompactBatch:
     episode_end: torch.Tensor
     valid: torch.Tensor
     sensor: torch.Tensor | None = None
-    prefix: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    prefix: tuple[torch.Tensor, ...] | None = None
     alignment_contact: torch.Tensor | None = None
     wrench: torch.Tensor | None = None
     wrench_by_source: torch.Tensor | None = None
     shank_valid: torch.Tensor | None = None
+
+    next_depth: torch.Tensor | None = None
+    depth_stack: torch.Tensor | None = None
+    depth_valid: torch.Tensor | None = None
+    task_command: torch.Tensor | None = None
+    base_action: torch.Tensor | None = None
+    residual_velocity: torch.Tensor | None = None
+    body_contact: torch.Tensor | None = None
+    anchor_update: torch.Tensor | None = None
+    sonic_only: torch.Tensor | None = None
 
     def mask(self):
         previous = self.valid[:, :-1] & ~self.episode_end[:, :-1]
@@ -219,6 +229,9 @@ def foot_velocity_supervision(predicted, measured, loaded):
 
 def compact_multistep_loss(model, task, batch, kernels=None):
     mask = batch.mask()
+    if getattr(model, "v1", False):
+        from .v1_loss import sequence_loss
+        return sequence_loss(model, task, batch, mask)
     return kernels.loss(batch, mask) if kernels is not None else compact_loss_tensor(model, task, batch, mask)
 
 

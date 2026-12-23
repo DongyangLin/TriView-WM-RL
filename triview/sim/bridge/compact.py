@@ -15,7 +15,7 @@ import torch
 import warp as wp
 
 from triview import compat
-from triview.training.state import PhysicalState,flatten_state
+from triview.training.state import PhysicalState, flatten_state, unflatten_state
 from triview.training.rotations import quat_to_mat,yaw_mat
 from triview.training.compact_contract import CompactLayout,ReferencePhysics
 from triview.training.compact_task import TrackingTask,FailureConfig
@@ -99,6 +99,7 @@ class CompactPhysicsReader:
 
 class CompactReplayAdapter:
     def __init__(self,env,*,height_query,scene_fingerprint,urdf,mesh_mode=False):
+        self.urdf = urdf
         self.env=env;self.command=env.reference;self.scene_fingerprint=scene_fingerprint
         snapshot=SnapshotAdapter(env,physics_context=env.physics_context,height_query=height_query,scene_fingerprint=scene_fingerprint)
         snapshot.read()
@@ -365,6 +366,20 @@ class CompactReplayAdapter:
             self.env._wm_numerical_invalid |= invalid;self.env.termination_manager.terminated |= invalid
             self.env.reward_manager._step_reward[invalid]=0.;reward=torch.where(invalid,0.,reward)
             components = self.env.reward_manager._step_reward.clone() * dt
+            if getattr(self, "record_v1", False):
+                from triview.rssm.contact import contact_targets
+                import warp as wp
+                solver = self.env.sim.physics_manager._solver
+                self.v1_torque = wp.to_torch(solver.mjw_data.qfrc_actuator)[:, -29:].clone()
+                terrain = self.task.grounded_terrain
+                data = self.env.scene["robot"].data
+                recorder = self.env.wrench_recorder
+                self.v1_targets = dict(timeout=self.env.termination_manager.time_outs.clone(),
+                                       body_contact=contact_targets(recorder.value, unflatten_state(snapshot.state).rotation),
+                                       contact_object_bits=recorder.object_bits)
+                if not hasattr(terrain, "student"):
+                    self.v1_targets["next_depth"] = terrain.camera(
+                        data.body_link_pos_w[:, terrain.torso], quat_to_mat(data.body_link_quat_w[:, terrain.torso]))
             self.capture=(snapshot,reward.detach().clone(),self.env.termination_manager.terminated.clone(),
                 self.env.termination_manager.time_outs.clone(),components)
             if self.reward_audit is None:

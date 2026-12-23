@@ -84,3 +84,26 @@ def integrate_state(state: PhysicalState, increment: torch.Tensor) -> PhysicalSt
                          R @ so3_exp(dth),
                          v + (R @ dv.unsqueeze(-1)).squeeze(-1),
                          w + (R @ dw.unsqueeze(-1)).squeeze(-1), q + dq, qd + dqd)
+
+
+def velocity_increment(before: PhysicalState, after: PhysicalState, rotation: torch.Tensor) -> torch.Tensor:
+    """Express a measured velocity change in the integrator's current base frame."""
+    local = rotation.transpose(-1, -2)
+    return torch.cat((
+        (local @ (after.linear_velocity - before.linear_velocity).unsqueeze(-1)).squeeze(-1),
+        (local @ (after.angular_velocity - before.angular_velocity).unsqueeze(-1)).squeeze(-1),
+        after.joint_velocity - before.joint_velocity,
+    ), -1)
+
+
+def integrate_velocity(state: PhysicalState, increment: torch.Tensor, substeps: int, physics_dt: float,
+                       *, trapezoid=False) -> PhysicalState:
+    """Integrate one control interval assuming constant acceleration over semi-implicit substeps."""
+    p, rotation, v, w, q, qd = state
+    dv, dw, dqd = increment.split((3, 3, NUM_JOINTS), -1)
+    dv = (rotation @ dv.unsqueeze(-1)).squeeze(-1)
+    dw = (rotation @ dw.unsqueeze(-1)).squeeze(-1)
+    dt = substeps * physics_dt
+    c = .5 if trapezoid else (substeps + 1) / (2 * substeps)
+    return PhysicalState(p + (v + c * dv) * dt, so3_exp((w + c * dw) * dt) @ rotation,
+                         v + dv, w + dw, q + (qd + c * dqd) * dt, qd + dqd)

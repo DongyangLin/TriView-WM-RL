@@ -10,6 +10,22 @@ from triview.training.compact_task import with_gradient
 from .kernels import gated_sum, sanitize_nonfinite
 
 
+def stumble_score(forces, ratio, minimum, *, smooth, weight=None):
+    """Weight the per-foot event and its straight-through force derivative identically."""
+    xy = forces[..., :2].norm(dim=-1)
+    margin = xy - ratio * forces[..., 2].abs()
+    hard = ((margin > 0.) & (xy > minimum)).to(xy)
+    if weight is not None:
+        weight = weight.detach()
+        hard = hard * weight
+    if not smooth:
+        return hard.sum(-1)
+    proxy = torch.sigmoid(margin / 5.) * torch.sigmoid((xy - minimum) / 5.)
+    if weight is not None:
+        proxy = proxy * weight
+    return with_gradient(hard.sum(-1), proxy.sum(-1))
+
+
 class PhysicsRewardModel:
     names = ("undesired_contacts", "feet_acc", "foot_stumble", "foot_slip")
 
@@ -27,7 +43,7 @@ class PhysicsRewardModel:
                 ratio = torch.where(selected, override, ratio)
         return ratio, params["min_xy_force"]
 
-    def __call__(self, bodies, foot_body_ids, foot_forces, peak_contacts, ankle_acceleration, terrain, *, smooth):
+    def __call__(self, bodies, foot_body_ids, foot_forces, peak_contacts, ankle_acceleration, terrain, *, smooth, stumble_weight=None):
         undesired, accel, _, slip = self.terms
         contact_threshold = undesired.params["threshold"]
         peak_contacts = peak_contacts.clamp_min(0.0)
@@ -40,15 +56,8 @@ class PhysicsRewardModel:
         acceleration = ankle_acceleration.square().sum(-1) * (1.0 - accel.params["cost_atten_alpha"] * level).clamp_min(0.0)
 
         forces = sanitize_nonfinite(foot_forces, nan=0.0, posinf=1e6, neginf=-1e6)
-        xy_force = forces[..., :2].norm(dim=-1)
-        z_force = forces[..., 2].abs()
         norm = forces.norm(dim=-1)
-        ratio, min_xy = self.stumble_thresholds(terrain)
-        margin = xy_force - ratio * z_force
-        collision = ((margin > 0.) & (xy_force > min_xy)).to(xy_force).sum(-1)
-        if smooth:
-            proxy = (torch.sigmoid(margin / 5.0) * torch.sigmoid((xy_force - min_xy) / 5.0)).sum(-1)
-            collision = with_gradient(collision, proxy)
+        collision = stumble_score(forces, *self.stumble_thresholds(terrain), smooth=smooth, weight=stumble_weight)
 
         force_threshold = slip.params["force_threshold"]
         stance = (norm > force_threshold).to(norm)

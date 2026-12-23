@@ -20,6 +20,13 @@ def broadcast_modules(modules):
 
 
 @torch.no_grad()
+def average_flat_gradient(flat):
+    if active():
+        dist.all_reduce(flat)
+        flat.div_(dist.get_world_size())
+
+
+@torch.no_grad()
 def average_gradients(parameters):
     if not active():
         return
@@ -27,8 +34,7 @@ def average_gradients(parameters):
     if not parameters:
         return
     flat = torch.cat([(p.grad if p.grad is not None else torch.zeros_like(p)).reshape(-1) for p in parameters])
-    dist.all_reduce(flat)
-    flat.div_(dist.get_world_size())
+    average_flat_gradient(flat)
     # Graph replay writes into fixed gradient buffers. Preserve their identity.
     sources, destinations = [], []
     for parameter, vector in zip(parameters, flat.split([p.numel() for p in parameters])):
@@ -37,6 +43,24 @@ def average_gradients(parameters):
         destinations.append(parameter.grad)
         sources.append(vector.view_as(parameter))
     torch._foreach_copy_(destinations, sources)
+
+
+def all_rank_flags(*values):
+    """Reduce several independent all-rank predicates with one host sync."""
+    flags = torch.stack(values).to(torch.int32)
+    if active():
+        dist.all_reduce(flags, op=dist.ReduceOp.MIN)
+    return flags.bool().tolist()
+
+
+def minibatch_weights(counts):
+    """Compute global empty flags and rank weights for fixed critic partitions."""
+    local = counts.float()
+    total = local.clone()
+    if active():
+        dist.all_reduce(total)
+        local = local * dist.get_world_size()
+    return (total == 0).tolist(), local / total.clamp_min(1)
 
 
 def all_ranks_have(value, device):
@@ -75,3 +99,13 @@ def sample_weighted_loss(loss, count):
     total = local.detach().clone()
     dist.all_reduce(total)
     return loss*(local*dist.get_world_size()/total.clamp_min(1))
+
+
+@torch.no_grad()
+def weight_branch_gradients(branches, counts):
+    """Weight disjoint local means after backward, outside the captured WM graph."""
+    if not active():
+        return
+    weights = sample_weighted_loss(torch.ones_like(counts, dtype=torch.float32), counts)
+    for branch, weight in zip(branches, weights, strict=True):
+        torch._foreach_mul_([p.grad for p in branch], weight)

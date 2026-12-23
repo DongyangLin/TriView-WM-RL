@@ -24,7 +24,10 @@ class TrainingSchedule:
         if not math.isfinite(self.utd) or self.utd <= 0 or self.wm_only_iters < 0 or self.lr <= 0 or self.lr_decay_iters < 1:
             raise ValueError("Invalid world-model training schedule")
 
-    def collect_steps(self):
+    def collect_steps(self, initial_steps=None):
+        if initial_steps is not None and not self.warmup_complete:
+            self.warmup_complete = True
+            return initial_steps
         self.step_accumulator += 1./self.utd
         steps = int(self.step_accumulator)
         self.step_accumulator -= steps

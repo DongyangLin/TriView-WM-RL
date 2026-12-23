@@ -27,9 +27,9 @@ def capsule_endpoints(frames, samples, radii):
     return pos, vel, r
 
 
-def closest_capsules(pa0, va0, ra, pb0, vb0, rb, dt):
+def closest_capsules(pa0, va0, ra, pb0, vb0, rb, dt, *, instantaneous=False):
     """Batched capsule sets, each with one or more segments in world coordinates."""
-    time = torch.arange(4, device=pa0.device, dtype=pa0.dtype) * (dt / 4)
+    time = torch.arange(1 if instantaneous else 4, device=pa0.device, dtype=pa0.dtype) * (dt / 4)
 
     def sweep(pos, vel):
         return pos[:, None] + time[:, None, None, None] * vel[:, None]

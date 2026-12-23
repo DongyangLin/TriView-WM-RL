@@ -19,6 +19,9 @@ class CompactReplayConfig(ReplayConfig):
     contact_impulse: bool = False
     recompute_geometry: bool = False
     side_contact: bool = False
+    region_count: int = 0
+    rssm_dim: int = 0
+    sonic_stride: int = 0
 
 class CompactReplay(WorldModelReplay):
     history_fields=('state','physics','memory','valid')
@@ -51,6 +54,14 @@ class CompactReplay(WorldModelReplay):
             transition['context']=context_seed(CompactLayout(self.config.reward_term_names),transition['context'])
         return super().add(transition,schema_id=schema_id)
 
+    def state_dict(self):
+        state = super().state_dict()
+        if not self.config.sonic_stride:
+            state["config"].pop("sonic_stride")
+        if not self.config.rssm_dim:
+            state["config"].pop("rssm_dim")
+        return state
+
     def load_state_dict(self,state):
         state=dict(state);state['config']=dict(state['config'])
         state['config'].setdefault('compact_context',False)
@@ -58,6 +69,9 @@ class CompactReplay(WorldModelReplay):
         state['config'].setdefault('contact_impulse',False)
         state['config'].setdefault('recompute_geometry',False)
         state['config'].setdefault('side_contact',False)
+        state['config'].setdefault('region_count',0)
+        state['config'].setdefault('rssm_dim',0)
+        state['config'].setdefault('sonic_stride',0)
         return super().load_state_dict(state)
 
     def resolved_context(self,window,device):
@@ -103,7 +117,10 @@ class CompactReplay(WorldModelReplay):
             available = (starts > 0) & (current_step > 0) & same_episode & consecutive & self.data['valid'][prior, envs]
             contact = self.data['auxiliary_target'][prior, envs, -2:]
             window['initial_contact'] = torch.where(available[:, None], contact, 0.)
-        return window,self.history(starts,envs,history_length),envs
+        history = self.history(starts, envs, history_length)
+        if self.config.rssm_dim:
+            history["rssm_prefix"] = self.filter_prefix(starts, envs, device)[0]
+        return window, history, envs
     def sample_dynamics_batch(self, batch_size, horizon, device):
         # Dynamics uses endogenous state/action plus the saved terrain category.
         # Full future reference frames are reconstructed for Actor/Critic instead.
