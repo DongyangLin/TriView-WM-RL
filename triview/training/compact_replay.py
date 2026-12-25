@@ -22,6 +22,7 @@ class CompactReplayConfig(ReplayConfig):
     region_count: int = 0
     rssm_dim: int = 0
     sonic_stride: int = 0
+    impulse_groups: int = 0
 
 class CompactReplay(WorldModelReplay):
     history_fields=('state','physics','memory','valid')
@@ -56,6 +57,8 @@ class CompactReplay(WorldModelReplay):
 
     def state_dict(self):
         state = super().state_dict()
+        if not self.config.impulse_groups:
+            state["config"].pop("impulse_groups")
         if not self.config.sonic_stride:
             state["config"].pop("sonic_stride")
         if not self.config.rssm_dim:
@@ -72,6 +75,7 @@ class CompactReplay(WorldModelReplay):
         state['config'].setdefault('region_count',0)
         state['config'].setdefault('rssm_dim',0)
         state['config'].setdefault('sonic_stride',0)
+        state['config'].setdefault('impulse_groups',0)
         return super().load_state_dict(state)
 
     def resolved_context(self,window,device):

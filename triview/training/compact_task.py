@@ -270,12 +270,20 @@ class TrackingTask(nn.Module):
         peak_contacts = physical_sensors[..., :self.undesired_contact_count]
         ankle_acceleration = physical_sensors[..., self.undesired_contact_count:]
         options = {}
+        if prediction.support_norm is not None:
+            options["support_norm"] = prediction.support_norm
         if imagined:
             options["stumble_weight"] = prediction.substep_contact[..., -1].detach()
         physical=self.physics_rewards(bodies,self.analytic.foot_indices,foot_forces,peak_contacts,
                                       ankle_acceleration,c['terrain'],smooth=smooth,**options)
         unsupported_sole = None
-        if prediction.load_logits is not None:
+        if self.layout.landing:
+            timed_out = (m["episode_clock"][..., 0]+1 >= m["episode_clock"][..., 1]) | (c["motion_completed"][...,0] > .5)
+            terrain, landing = self.grounded_terrain(
+                prediction.state, bodies, c, foot_forces, foot_timers, history=m["landing"],
+                support_norm=prediction.support_norm, failure=failure * (~timed_out),
+                landing_probability=landing_probability if event_touchdown else None, smooth=smooth)
+        elif prediction.load_logits is not None:
             feet = indices_like(action, self.analytic.foot_indices)
             foot_rotation = bodies.rotation[..., feet, :, :]
             offset = self.analytic.kinematics.contact_site_offset
@@ -292,6 +300,8 @@ class TrackingTask(nn.Module):
         else:
             terrain = self.grounded_terrain(prediction.state,bodies,c,foot_forces,foot_timers)
         fields = self.fields(context, memory, xi)
+        if self.layout.landing:
+            fields["progress_history"] = m["path_progress"]
         if source_rotation is not None:
             fields["source_rotation"] = source_rotation
         analytic = self.analytic.analytic_from_bodies(prediction.state, bodies, fields, action, residual)
@@ -310,6 +320,8 @@ class TrackingTask(nn.Module):
         following={'previous_action':action,'previous_residual':residual,'sidecar':sidecar,
             'foot_timers':foot_timers,'path_progress':path,
             'episode_clock':torch.stack((clock[...,0]+1,clock[...,1],(clock[...,2]-1).clamp_min(1)),-1)}
+        if self.layout.landing:
+            following["landing"] = landing
         names=(*self._tracking_names,*self.physics_rewards.names,*self.grounded_terrain.names)
         components=torch.cat((analytic,physical,terrain),-1)[...,indices_like(action, (names.index(name) for name in self.analytic_names))]
         return CompactTaskOutput(components.sum(-1),components,failure,self.layout.pack_memory(following),
@@ -340,6 +352,9 @@ class TrackingTask(nn.Module):
             # Local to the value readout. The next dynamics and reward still use live memory.
             previous, residual = previous.detach(), residual.detach()
         small=torch.cat((previous,residual,m['sidecar'].flatten(-2),m['foot_timers'].flatten(-2),m['episode_clock']/1000.,summary),-1)
+        if self.layout.landing:
+            pending = m["landing"].flatten(-2)
+            small = torch.cat((small, pending.detach() if detach_history else pending), -1)
         goal=provider.motion_reference(state,context,add_noise=False).flatten(-2)
         return torch.cat((invariant_features(state),error,qref-state.joint_position,root,ori,z.flatten(-3),
                           self.physics.normalize(xi),small,goal),-1)

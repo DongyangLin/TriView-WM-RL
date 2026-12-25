@@ -28,6 +28,7 @@ from triview.training.trainer import ImaginedUpdateConfig
 from triview.training.segmented import ActionClip, CONTRACT as SEGMENT_CONTRACT, REAL_WEIGHT, SEGMENT
 from triview.training.compact_trainer import CompactStart, compact_actor_critic_update
 from triview.training.schedule import TrainingSchedule
+from triview.training.kinematics import CONTACT_FOOT_LINKS
 from triview.training.distributed import (
     active,
     broadcast_modules,
@@ -142,10 +143,30 @@ class TriViewTrainingConfig(TrainingConfig):
     v11: bool = False
     v12: bool = False
     v13: bool = False
+    v14: bool = False
+    v15: bool = False
+    v16: bool = False
+    active_contact_regions: tuple[str, ...] = CONTACT_FOOT_LINKS
+
+    @property
+    def single_frame(self):
+        return self.v15 or self.v16
+
+    @property
+    def external_contact(self):
+        return self.v14 or self.single_frame
+
+    @property
+    def actor_lr_scale(self):
+        return .5 if self.single_frame else 1.
+
+    @property
+    def bounded_critic(self):
+        return self.v13 or self.external_contact
 
     @property
     def action_value(self):
-        return self.v12 or self.v13
+        return self.v12 or self.bounded_critic
 
     @property
     def dual_response(self):
@@ -232,14 +253,14 @@ class TriViewTrainingConfig(TrainingConfig):
         absolute = self.architecture == "v1" and self.residual_head == "absolute"
         if self.forecast_steps is None:
             object.__setattr__(self, "forecast_steps", 1 if absolute and not self.legacy_absolute else 5)
-        if sum((self.v11, self.v12, self.v13)) > 1:
+        if sum((self.v11, self.v12, self.v13, self.v14, self.v15, self.v16)) > 1:
             raise ValueError("Choose only one v1 version")
         if self.critic_huber_delta is None:
-            object.__setattr__(self, "critic_huber_delta", 0. if self.v13 else 2.)
-        if self.v13 and self.critic_huber_delta:
-            raise ValueError("v1.13 requires MSE critic regression")
+            object.__setattr__(self, "critic_huber_delta", 0. if self.bounded_critic else 2.)
+        if self.bounded_critic and self.critic_huber_delta:
+            raise ValueError("Bounded critic requires MSE critic regression")
         if self.action_value and (self.architecture != "v1" or self.horizon != 32 or self.wm_window != 8):
-            raise ValueError("v1.12 and v1.13 require V1, full H=32 and WM window 8")
+            raise ValueError("v1.12–v1.15 require V1, full H=32 and WM window 8")
         if self.dual_response:
             object.__setattr__(self, "v10", True)
             if self.horizon != 32:
@@ -252,7 +273,7 @@ class TriViewTrainingConfig(TrainingConfig):
             if self.pi_batch is None:
                 object.__setattr__(self, "pi_batch", 2048)
         elif (self.response_coef, self.response_epsilon) != (.1, .03):
-            raise ValueError("Response options require --v10, --v11, --v12 or --v13")
+            raise ValueError("Response options require --v10, --v11, --v12, --v13 or --v14/--v15")
         for key, value, legacy in (("warmup_steps", 9, 64), ("wm_updates", 10, 8),
                                    ("pi_batch", 4096, 2048), ("wm_only_iters", 0, 1000 if self.v8 else 300)):
             if getattr(self, key) is None:
@@ -377,9 +398,17 @@ def build_triview_modules(adapter, sonic_base, config):
         recorder = adapter.env.wrench_recorder
         trajectory = config.trajectory(adapter.env.reference.frame_skips)
         contact_options = {}
-        if config.action_value:
+        if config.action_value and not config.external_contact:
             from triview.sim.backend.wrench import allowed_contact_pairs
             contact_options["contact_pairs"] = allowed_contact_pairs(adapter.env)
+        if config.external_contact:
+            from triview.rssm.contact_decoder import LAYOUT, V15_LAYOUT
+            from triview.rssm.contact_geometry import register_regions
+            spec = register_regions(recorder.groups.table, config.active_contact_regions,
+                                    adapter.task.analytic.kinematics.body_names)
+            contact_options.update(V15_LAYOUT if config.single_frame else LAYOUT, contact_spec=spec)
+            if config.v16:
+                contact_options["response_prior"] = True
         cfg = V1Config(**contact_options,
             regions=recorder.names, feet=recorder.foot_regions, undesired=recorder.undesired,
             ankle_dim=len(adapter.ankle_acceleration_ids), forecast_steps=config.forecast_steps,
@@ -497,7 +526,7 @@ class TriViewRunner:
         adapter.event_touchdown = config.event_touchdown
         self.device = env.device
         from triview.training.memory import DeviceMemory
-        self.device_memory = DeviceMemory(self.device) if config.v13 and torch.device(self.device).type == "cuda" else None
+        self.device_memory = DeviceMemory(self.device) if config.bounded_critic and torch.device(self.device).type == "cuda" else None
         from triview.training.execution import configure_execution, CompactKernels
 
         configure_execution(config.amp, config.tf32)
@@ -517,7 +546,6 @@ class TriViewRunner:
             adapter.schema_id += "-v8-sonic" if config.v8 else "-v7-episode"
         self._wm_kernel_warm = False
         self._actor_kernel_warm = False
-        snapshot = adapter.read()
         self.layout = adapter.layout
         self.task = adapter.task
         self.physics = adapter.physics
@@ -530,7 +558,9 @@ class TriViewRunner:
             from triview.sim.backend.wrench import BodyRecorder
 
             adapter.record_v1 = True
-            env.wrench_recorder = BodyRecorder(env, adapter.foot_sensor_ids, adapter.undesired_contact_ids)
+            env.wrench_recorder = BodyRecorder(
+                env, adapter.foot_sensor_ids, adapter.undesired_contact_ids, external_only=config.external_contact
+            )
             replay_type = V1Replay
             if config.v10:
                 from triview.rssm.replay import DepthReplay
@@ -547,15 +577,16 @@ class TriViewRunner:
                 env, adapter.foot_sensor_ids, contact_sources=config.contact_sources
             )
             replay_type = ContactSourceReplay if config.contact_sources else WrenchReplay
+        if config.external_contact:
+            groups = env.wrench_recorder.groups
+            adapter.schema_id += "-last-" + groups.table["hash"]
+        snapshot = adapter.read()
         self.model, self.policy = build_triview_modules(adapter, sonic_base, config)
         self.model.to(self.device)
-        from triview.training.dynamics_graph import wm_parameters
+        from triview.training.dynamics_graph import wm_branches, wm_parameters
         self.wm_parameters = wm_parameters(self.model)
         if config.v9:
-            self.wm_branches = (
-                tuple(p for name, p in self.model.named_parameters() if not name.startswith(("dynamics.", "sensor.value."))),
-                tuple(self.model.dynamics.parameters()),
-            )
+            self.wm_branches = wm_branches(self.model)
         self.policy.to(self.device)
         from triview.sim.task.config import training_contract
         from triview.training.observation_noise import ObservationNoise
@@ -580,7 +611,7 @@ class TriViewRunner:
         from triview.training.critic import value_upper_bound
 
         v_max = (value_upper_bound(env.reward_manager, env.step_dt, ImaginedUpdateConfig.gamma)
-                 if config.v13 else None)
+                 if config.bounded_critic else None)
         self.critic = ValueCritic(features.shape[-1], v_max=v_max).to(self.device)
         self.kernels = CompactKernels(self.model, self.task, enabled=config.compile)
         # All v1.13 stages run serially on this rank's training stream. WM and
@@ -598,7 +629,7 @@ class TriViewRunner:
             from triview.training.dynamics_graph import DynamicsGraph
 
             self.dynamics_graph = DynamicsGraph(self.model, self.task, pool)
-            if config.v13:
+            if config.bounded_critic:
                 from triview.training.dynamics_graph import LocalGraph
                 self.response_graph = LocalGraph(pool)
         self.modules = {
@@ -611,7 +642,7 @@ class TriViewRunner:
         self.optimizers = {
             "world_model": torch.optim.Adam(self.wm_parameters, lr=config.lr, **adam_options),
             "actor": torch.optim.Adam(
-                self.policy.actor.parameters(), lr=config.lr, betas=(0.9, 0.95), **adam_options
+                self.policy.actor.parameters(), lr=config.lr * config.actor_lr_scale, betas=(0.9, 0.95), **adam_options
             ),
             "critic": torch.optim.Adam(self.critic.parameters(), lr=config.lr, **adam_options),
         }
@@ -703,8 +734,34 @@ class TriViewRunner:
             self.metadata["config"].pop("v11")
             if self.v1 and not config.action_value:
                 self.metadata["dynamics_config"].pop("stumble_coef")
+        if config.v16:
+            self.metadata.update(response_prior=True, curriculum="stratified_start_v1",
+                                 reward_layout="progress_support_settle_v16")
+        else:
+            self.metadata["config"].pop("v16")
+            self.metadata["dynamics_config"].pop("response_prior", None)
+        if not config.v15:
+            self.metadata["config"].pop("v15")
         if not config.v13:
             self.metadata["config"].pop("v13")
+        if not config.v14:
+            self.metadata["config"].pop("v14")
+        if config.single_frame:
+            from triview.rssm.contact_decoder import V15_LAYOUT
+            self.metadata.update(V15_LAYOUT, actor_lr_scale=config.actor_lr_scale)
+            self.metadata["config"]["actor_lr_scale"] = config.actor_lr_scale
+        else:
+            for key in ("actor_hidden_dims", "isolate_contact", "online_rollout_steps", "value_layout"):
+                self.metadata["dynamics_config"].pop(key, None)
+        if config.external_contact:
+            table = env.wrench_recorder.groups.table
+            self.metadata["dynamics_config"].pop("contact_pairs")
+            self.metadata.update(actor_layout=self.model.config.actor_layout, contact_layout=self.model.config.contact_layout,
+                                 group_table=table, group_hash=table["hash"])
+        else:
+            self.metadata["config"].pop("active_contact_regions")
+            for key in ("actor_layout", "contact_layout", "contact_spec"):
+                self.metadata["dynamics_config"].pop(key, None)
         if not config.v12:
             self.metadata["config"].pop("v12")
         if not config.action_value:
@@ -774,7 +831,7 @@ class TriViewRunner:
                                      rssm_refilter_steps=V1Replay.refilter_steps)
             if config.v10:
                 from triview.rssm.vision import CONTRACT
-                version = next(v for v in (13, 12, 11, 10) if getattr(config, f"v{v}"))
+                version = next(v for v in (16, 15, 14, 13, 12, 11, 10) if getattr(config, f"v{v}"))
                 self.metadata.update(runner_version=version, observation=CONTRACT)
             if config.v8:
                 self.metadata.update(actor_return="physical_minus_control", sonic_stride=env.sonic_stride,
@@ -791,17 +848,28 @@ class TriViewRunner:
                     contact_calibration="last_normal_impulses",
                     contact_asset=self.task.analytic.kinematics.asset_sha256,
                 )
-                if config.v13:
+                if config.single_frame:
+                    self.metadata["action_value"].update(
+                        layout=self.model.config.value_layout, groups=("interaction", "stability"),
+                        horizon=32, gamma=.99, bootstrap=False,
+                    )
+                if config.bounded_critic:
                     self.metadata["full_bptt"].update(real_weight=0., target_rate=0.)
                     self.metadata["critic_contract"] = dict(
                         bootstrap="online", v_max=v_max, loss="mse", labels="imagined_lambda",
                         detach_history=True, epochs=ImaginedUpdateConfig.critic_epochs,
                         minibatches=ImaginedUpdateConfig.critic_minibatches,
                     )
-                    print(f"[v1.13] critic={self.metadata['critic_contract']}", flush=True)
+                    print(f"[v1.{version}] critic={self.metadata['critic_contract']}", flush=True)
+                if config.external_contact:
+                    geometry = self.model.dynamics.impulses.geometry
+                    contact_info = (f"regions={config.active_contact_regions} "
+                                    f"groups={len(geometry.group_ids)}/{len(table['keys'])} hash={table['hash']}")
+                else:
+                    contact_info = f"pairs={self.model.config.contact_pairs}"
                 print(f"[v1.{self.metadata['runner_version']}] rank={self.rank} wm={config.wm_batch} actor={config.pi_batch*self.world_size} "
                       f"H=32 full BPTT, control={config.real_residual_coef} stumble={config.stumble_coef} "
-                      f"response={config.response_coef} pairs={self.model.config.contact_pairs}",flush=True)
+                      f"response={config.response_coef} {contact_info}",flush=True)
             if self.policy.actor.absolute:
                 self.metadata["execution"] = "absolute_" + config.exploration
             else:
@@ -827,6 +895,7 @@ class TriViewRunner:
             contact_impulse=True,
             recompute_geometry=True,
             side_contact=True,
+            impulse_groups=len(groups.table["keys"]) if config.external_contact else 0,
             region_count=len(self.model.config.regions) if self.v1 else 0,
             rssm_dim=self.model.config.memory_dim if config.episode_replay else 0,
             sonic_stride=env.sonic_stride if config.v8 else 0,
@@ -1122,15 +1191,16 @@ class TriViewRunner:
         contact_counts = {}
         valid_transitions = torch.zeros((), dtype=torch.long, device=self.device)
         measure = cfg.dual_response and (iteration == 0 or cfg.sonic_audit_due(iteration + 1))
+        if cfg.external_contact:
+            from scripts.diagnostics.contact_v14 import due
+            measure = measure or due(iteration)
         from triview.training.timing import StepTimer
         timer = StepTimer(self.device) if cfg.dual_response else None
         for wm_index in range(cfg.wm_updates):
             batch = self.replay.sample_dynamics_batch(cfg.wm_batch, cfg.wm_window, self.device)
             if measure and wm_index == cfg.wm_updates - 1:
                 from triview.training.v1_loss import dynamics_loss
-                stumble_ratio = dynamics_loss(self.model, self.task, batch, batch.mask(), audit=True)[1][
-                    "dynamics/stumble_grad_ratio"
-                ]
+                audit_metrics = dynamics_loss(self.model, self.task, batch, batch.mask(), audit=True)[1]
             if timer:
                 timer.mark("wm_sample")
             filter_update_id = self.wm_update_id
@@ -1140,12 +1210,12 @@ class TriViewRunner:
                 wm_losses = compact_multistep_loss(self.model, self.task, batch, self.kernels)
             else:
                 # V1 uses valid-step means and needs rank weighting after replay.
-                wm_losses = self.dynamics_graph.backward(batch, reuse_metrics=cfg.v13)
+                wm_losses = self.dynamics_graph.backward(batch, reuse_metrics=cfg.bounded_critic)
             if timer:
                 timer.mark("wm_graph")
             for key, value in wm_losses.items():
                 if key.startswith(
-                    ("contact/force15/", "contact/stumble", "contact/phase/", "contact/velocity/")
+                    ("impulse/", "contact/force15/", "contact/stumble", "contact/phase/", "contact/velocity/")
                 ):
                     contact_counts[key] = contact_counts.get(key, 0) + value.detach()
             wm_loss = wm_losses["loss"]
@@ -1157,7 +1227,8 @@ class TriViewRunner:
             if cfg.v9:
                 if self.dynamics_graph is None:
                     wm_loss.backward()
-                counts = torch.stack((wm_losses["valid_transitions"], wm_losses["dynamics/valid"]))
+                counts = torch.stack((wm_losses["valid_transitions"],) +
+                                     (wm_losses["dynamics/valid"],) * (len(self.wm_branches) - 1))
                 weight_branch_gradients(self.wm_branches, counts)
                 if timer:
                     timer.mark("wm_weight")
@@ -1170,6 +1241,7 @@ class TriViewRunner:
                     )
                     wm_losses.update(response_metrics)
                     response_total = response_metrics["response/loss"] + response_metrics.get("sensor_response/loss", 0.)
+                    response_total = response_total + response_metrics.get("impulse_response/loss", 0.)
                     wm_losses["log_loss"] = wm_losses["log_loss"] + cfg.response_coef * response_total
             elif self.dynamics_graph is None:
                 sample_weighted_loss(wm_loss, wm_losses["batch_sequences"]).backward()
@@ -1179,13 +1251,15 @@ class TriViewRunner:
                     parameter.grad.mul_(weight)
             if timer:
                 timer.mark("wm_response")
-            if cfg.v13 and self.dynamics_graph is not None:
+            if cfg.bounded_critic and self.dynamics_graph is not None:
                 average_flat_gradient(self.dynamics_graph.flat_grad)
             else:
                 average_gradients(self.wm_parameters)
             if cfg.v9:
                 norm = torch.stack([torch.nn.utils.clip_grad_norm_(branch, 1.) for branch in self.wm_branches])
-                wm_losses["sensor_grad_norm"], wm_losses["dynamics_grad_norm"] = norm
+                wm_losses["sensor_grad_norm"], wm_losses["dynamics_grad_norm"] = norm[:2]
+                if cfg.single_frame:
+                    wm_losses["contact_grad_norm"] = norm[2]
             else:
                 norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
             if not torch.isfinite(norm).all():
@@ -1208,7 +1282,11 @@ class TriViewRunner:
         }
         self.policy.set_feedback(cfg.feedback_enabled(iteration))
         if measure:
-            metrics["wm_dynamics/stumble_grad_ratio"] = float(stumble_ratio)
+            metrics.update({"wm_" + k: float(v) for k, v in audit_metrics.items() if k.endswith("_grad_ratio")})
+        if cfg.single_frame:
+            metrics["actor_lr"] = self.optimizers["actor"].param_groups[0]["lr"]
+            for branch in ("sensor", "dynamics", "contact"):
+                metrics[f"wm_{branch}_updates"] = wm_updates_applied
         metrics['lineage'] = self.metadata['lineage']
         metrics['film_enabled'] = self.policy.feedback and not self.v1
         if self.v1:
@@ -1227,6 +1305,13 @@ class TriViewRunner:
         metrics['actor_cuda_graph'] = False
         metrics['wm_graph_capture'] = wm_capturing
         metrics['actor_graph_capture'] = False
+        if cfg.external_contact:
+            metrics.update(self.env.wrench_recorder.drain_self_contacts())
+            keys = sorted(k for k in contact_counts if k.startswith("impulse/"))
+            totals = torch.stack([contact_counts[k].float() for k in keys])
+            if active():
+                dist.all_reduce(totals)
+            contact_counts.update(zip(keys, totals.tolist()))
         metrics.update({'wm_all_' + k: float(v) for k, v in contact_counts.items()})
         metrics['wm_cuda_graph'] = self.dynamics_graph is not None
         metrics['wm_updates_applied'] = wm_updates_applied
@@ -1245,7 +1330,7 @@ class TriViewRunner:
             imagination_sample_time=0.0,
             actor_critic_time=0.0,
         )
-        if cfg.v13:
+        if cfg.bounded_critic:
             # Single-step actor has no nominal target. Free the final WM sample
             # (especially camera stacks) before materialising actor references.
             if self.device_memory:
@@ -1286,8 +1371,8 @@ class TriViewRunner:
                 metrics['actor_first_compiled_update'] = cfg.compile and not self._actor_kernel_warm
                 metrics["actor_cuda_graph"] = self.actor_graph is not None
                 graph = self.actor_graph
-                if graph and cfg.v13 and cfg.pi_batch == 1024 and cfg.horizon == 32 and not measure:
-                    graph.prepare_second(self.device)
+                if graph and cfg.bounded_critic and cfg.pi_batch == 1024 and cfg.horizon == 32 and not measure:
+                    graph.prepare_second(self.device, full_history=self.policy.full_history)
                 captures_before = graph.capture_count if graph else 0
                 real_values = None
                 if timer:
@@ -1317,6 +1402,15 @@ class TriViewRunner:
                     from triview.rssm.refinement import sample_real_values
 
                     real_values = sample_real_values(self, cfg.pi_batch, ImaginedUpdateConfig.gamma)
+                probe = cfg.single_frame and iteration < 100
+                if probe:
+                    from triview.training.physical_rollout import initial_belief
+                    with torch.no_grad():
+                        belief = initial_belief(self.model.sensor, sensor_prefix)
+                        base = self.policy.base(history, provider.motion_reference(state, contexts[0], add_noise=False))
+                        inputs = self.policy.actor.inputs(self.model.sensor, belief, history[:, -1], base)
+                        before = self.policy.actor.predict(inputs)
+                    timer.mark("actor_probe")
                 values = compact_actor_critic_update(
                     self.model,
                     self.task,
@@ -1357,6 +1451,13 @@ class TriViewRunner:
                     upper_waist_coef=cfg.upper_waist_coef,
                     flat_identity_coef=cfg.flat_identity_coef,
                 )
+                if probe:
+                    from triview.training.segmented import global_sum
+                    with torch.no_grad():
+                        change = self.policy.actor.predict(inputs) - before
+                        total = global_sum(change.square().sum())
+                        metrics["actor/update_rms"] = float((total / (change.numel() * self.world_size)).sqrt())
+                    timer.mark("actor_probe")
                 if "imagination_trace" in values:
                     metrics["imagination_trace"] = values.pop("imagination_trace").tolist()
                 metrics.update(
@@ -1394,7 +1495,7 @@ class TriViewRunner:
             iteration=self.iteration,
             replay=self.replay,
             runner_state=self.schedule.state_dict()
-            | ({"motion_plan": self.env.motion_bank.plan} if self.config.v13 else {})
+            | ({"motion_plan": self.env.motion_bank.plan} if self.config.bounded_critic else {})
             | ({"action_clip": self.action_clip.state_dict(), "value_rng": self.value_rng.get_state()}
                if self.config.dual_response else {})
             | ({"action_value": self.value_training.state_dict()} if self.config.action_value else {})
@@ -1483,7 +1584,7 @@ class TriViewRunner:
         counters.pop("motion_plan", None)  # A training resume starts fresh simulator episodes.
         environment = counters.pop("environment")
         self.adapter.reference_cache.load_state_dict(
-            counters.pop("reference_cache"), replay=self.replay if self.config.v13 else None, horizon=self.config.horizon
+            counters.pop("reference_cache"), replay=self.replay if self.config.bounded_critic else None, horizon=self.config.horizon
         )
         logging_state = counters.pop('logging', None)
         if logging_state is not None:
@@ -1583,9 +1684,9 @@ class TriViewRunner:
                         collection_tick - tick if interval and it > 0 and it % interval == 0 else 0.0
                     )
                     lr = self.schedule.learning_rate(it)
-                    for opt in self.optimizers.values():
+                    for name, opt in self.optimizers.items():
                         for group in opt.param_groups:
-                            group["lr"] = lr
+                            group["lr"] = lr * self.config.actor_lr_scale if name == "actor" else lr
                     steps = self.schedule.collect_steps(self.config.warmup_steps if self.config.v9 else None)
                     real_reward = self.collect(steps)
                     collection_time = time.monotonic() - tick
@@ -1603,13 +1704,21 @@ class TriViewRunner:
                     self.iteration += 1
                     milestone = self.iteration in archive
                     if milestone or self.iteration % self.config.checkpoint_every == 0 or self.iteration == max_iterations:
+                        save_tick = time.monotonic()
                         checkpoint = str(self.save())
                         if milestone:
                             folder = self.run_dir / "milestones"
                             folder.mkdir(exist_ok=True)
                             (folder / Path(checkpoint).name).hardlink_to(checkpoint)
+                        metrics["time/checkpoint"] = time.monotonic() - save_tick
                     else:
                         checkpoint = None
+                    if self.config.external_contact:
+                        from scripts.diagnostics import contact_v14
+                        if contact_v14.due(it):
+                            contact_tick = time.monotonic()
+                            metrics.update(contact_v14.audit(self))
+                            metrics["time/contact_audit"] = time.monotonic() - contact_tick
                     periodic = audit_every and (it == 0 or self.iteration % audit_every == 0)
                     if self.replay.size >= 32 and (self.config.sonic_audit_due(self.iteration) or periodic):
                         from scripts.diagnostics.audit_v1 import training_audit

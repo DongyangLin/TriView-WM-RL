@@ -70,6 +70,38 @@ def world_checks(args, model, task, replay):
                 model.residual_head.bias.add_(.0001)
 
 
+def response_checks(model, task, saved):
+    """Compare every paired gradient row with changing real Newton inputs, including an empty rank."""
+    from triview.training.dynamics_graph import LocalGraph, capture_view
+    from triview.training.response import PairReplay, local_response
+
+    view, graph = capture_view(model), LocalGraph()
+    replay = PairReplay("cuda:0", 42)
+    replay.load_state_dict(saved["runner_state"]["response"]["replay"])
+    scales = model.feet.new_tensor(saved["metadata"]["response"]["scales"], dtype=torch.float32)
+    report = []
+    for i in range(3):
+        pairs = replay.sample()
+        if i == 1:
+            pairs["valid"].zero_()
+        expected = local_response(model, task, pairs, scales)
+        keys = sorted(pairs)
+
+        def evaluate(scale, *values):
+            return local_response(view, task, dict(zip(keys, values)), scale)
+
+        actual = graph(evaluate, scales, *(pairs[k] for k in keys))
+        torch.testing.assert_close(actual, expected)
+        rows = {}
+        for name, (stats, _, grads), (_, _, reference) in zip(
+            ("velocity", "sensor", "impulse"), actual, expected, strict=True
+        ):
+            rows[name] = dict(valid=int(stats[1]), max_error=max(
+                float((x - y).abs().max()) for x, y in zip(grads, reference, strict=True)))
+        report.append(rows)
+    return report
+
+
 def actor_checks(args, model, task, policy, saved, replay):
     graph = ActorGraph()
     noise = (saved['metadata'].get('training_contract') or training_contract())['noise']
@@ -81,7 +113,7 @@ def actor_checks(args, model, task, policy, saved, replay):
         control_cost_coef=saved["metadata"].get("control_cost_coef", 0.),
     )
     v1 = getattr(model, "v1", False)
-    if saved["metadata"]["runner_version"] in (12, 13):
+    if saved["metadata"]["runner_version"] in (12, 13, 14, 15, 16):
         from triview.training.segmented import ActionClip
         clip = ActionClip(args.horizon,args.batch,"cuda:0",fixed=True)
         clip.load_state_dict(saved["runner_state"]["action_clip"])
@@ -107,7 +139,11 @@ def actor_checks(args, model, task, policy, saved, replay):
             if v1:
                 critic.load_state_dict(saved["modules"].get("target_critic",saved["modules"]["critic"]))
 
+        if getattr(policy, "full_history", False):
+            start.history.requires_grad_()
+
         def evaluate(fn):
+            start.history.grad = None
             policy.zero_grad(set_to_none=True)
             delta = z.new_zeros((args.batch, 29), requires_grad=True)
             with frozen_parameters(model, critic):
@@ -122,11 +158,13 @@ def actor_checks(args, model, task, policy, saved, replay):
                      if x.requires_grad and not name.startswith("nominal.")] + [delta.grad]
             if config.action_clip is not None:
                 grads.append(config.action_clip.norms.clone())
+            if start.history.requires_grad:
+                grads.append(start.history.grad)
             return loss, grads, result[7], result[9], result[11]
         # Cover both the recompute path and the retained first forward, using
         # the same headroom check as training on the second input.
-        if saved["metadata"]["runner_version"] == 13 and args.batch == 1024 and args.horizon == 32:
-            graph.prepare_second(z.device)
+        if saved["metadata"]["runner_version"] in (13, 14, 15, 16) and args.batch == 1024 and args.horizon == 32:
+            graph.prepare_second(z.device, full_history=policy.full_history)
         row = compare(evaluate, graph, i)
         yield dict(row, actor_second_graph=graph.second is not None)
         with torch.no_grad():
@@ -167,7 +205,10 @@ def audit(args):
     for row in checks:
         print(row, flush=True)
         rows.append(row)
-    return dict(mode=args.mode, device=torch.cuda.get_device_name(), batch=args.batch, horizon=args.horizon,
+    extra = {}
+    if args.mode == "wm" and saved["metadata"]["runner_version"] in (14, 15, 16) and "response" in saved["runner_state"]:
+        extra["response"] = response_checks(model, task, saved)
+    return dict(**extra, mode=args.mode, device=torch.cuda.get_device_name(), batch=args.batch, horizon=args.horizon,
                 window=args.window, view_kl=model.config.view_kl, stumble_coef=getattr(model.config, "stumble_coef", None),
                 peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                 peak_reserved_bytes=torch.cuda.max_memory_reserved(),

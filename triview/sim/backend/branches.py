@@ -79,6 +79,14 @@ class NewtonBranches:
             torch.where(slots >= 0, mapping, -1).flatten(), (1, 0), value=-1
         ).int()
 
+        if hasattr(env.wrench_recorder, "groups"):
+            from .impulse import GroupRecorder
+            self.groups = GroupRecorder.from_model(
+                model, terrain.mesh_prim_path, env.wrench_recorder.names, self.slots, size
+            )
+            if self.groups.table["hash"] != env.wrench_recorder.groups.table["hash"]:
+                raise ValueError("Branch Newton shapes differ from the live group table")
+
     def _read(self):
         s = self.state
         pose = wp.to_torch(s.body_q).view(self.size, 30, 7)[:, 0]
@@ -164,28 +172,17 @@ class NewtonBranches:
                 data = solver.mjw_data
                 torque = wp.to_torch(data.qfrc_actuator)[:, -29:]
                 self.saturated |= ((limit > 0) & (torque.abs() >= limit - 1.0e-4)).any(-1)
-                wp.launch(
-                    _sum_contacts,
-                    dim=data.naconmax,
-                    device=self.model.device,
-                    inputs=[
-                        c.rigid_contact_count,
-                        c.rigid_contact_shape0,
-                        c.rigid_contact_shape1,
-                        c.rigid_contact_normal,
-                        c.force,
-                        data.contact.pos,
-                        data.contact.worldid,
-                        data.contact.geom,
-                        solver.mjw_model.geom_bodyid,
-                        data.xpos,
-                        wp.from_torch(self.slots),
-                        substep,
-                        wp.from_torch(self.wrench),
-                        None,
-                        None,
-                        None,
-                        None,
-                    ],
-                )
+                inputs = [
+                    c.rigid_contact_count, c.rigid_contact_shape0, c.rigid_contact_shape1,
+                    c.rigid_contact_normal, c.force, data.contact.pos, data.contact.worldid,
+                    data.contact.geom, solver.mjw_model.geom_bodyid, data.xpos,
+                ]
+                if hasattr(self, "groups"):
+                    self.groups.record(inputs, data.naconmax, substep, self.wrench)
+                else:
+                    wp.launch(
+                        _sum_contacts, dim=data.naconmax, device=self.model.device,
+                        inputs=[*inputs, wp.from_torch(self.slots), substep, wp.from_torch(self.wrench),
+                                None, None, None, None],
+                    )
             return self._read(), self.wrench[..., :3].norm(dim=-1) > 1.0, targets[:, self.public]

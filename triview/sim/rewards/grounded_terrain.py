@@ -246,7 +246,7 @@ class TerrainRewardModel:
         return self._allowed(context, self.touchdown)
 
     def __call__(self, state, bodies, context, foot_forces, foot_timers, *, soft_foothold=None,
-                 landing_probability=None):
+                 landing_probability=None, history=None, support_norm=None, failure=None, smooth=False):
         position = bodies.position[..., indices_like(foot_forces, self.feet), :]
         rotation = bodies.rotation[..., indices_like(foot_forces, self.feet), :, :]
         heights = torch.stack(tuple(
@@ -264,9 +264,12 @@ class TerrainRewardModel:
         )
         support = torch.where(has_hit, support, 0.)
         magnitude = torch.linalg.vector_norm(foot_forces, dim=-1)
+        if history is not None and support_norm is None:
+            raise ValueError("v1.16 requires separate support forces")
+        load = magnitude if history is None else support_norm
         threshold, scale = params["force_threshold"], params["force_soft_scale"]
         contact = remove_zero_force_sigmoid_tail(
-            torch.sigmoid((magnitude - threshold) / scale), force_threshold=threshold, force_soft_scale=scale
+            torch.sigmoid((load - threshold) / scale), force_threshold=threshold, force_soft_scale=scale
         )
         expected, confidence = context["reference_contact"].clamp(0., 1.).unbind(-1)
         legal_weight = expected * confidence
@@ -275,7 +278,12 @@ class TerrainRewardModel:
         stance = torch.where(contact_mass > 1.e-6, contact_quality / contact_mass.clamp_min(1.e-6), 0.)
 
         params = self.touchdown
-        if soft_foothold is None:
+        if history is not None:
+            from triview.training.landing import landing_step
+            unsupported, following = landing_step(
+                history, position, rotation, self.mesh, magnitude, support_norm, foot_timers, self.dt, params,
+                failure, self.touchdown_allowed(context), landing_probability=landing_probability, smooth=smooth)
+        elif soft_foothold is None:
             hits = torch.where(torch.isfinite(heights), heights, -1000.)
             sole = position[..., 2] + params["sole_z_offset"]
             unsupported = landing_penalty(sole[..., None] - hits, magnitude, foot_timers, self.dt,
@@ -304,4 +312,5 @@ class TerrainRewardModel:
         swing = foot_forces[..., 2].abs() < params["force_threshold"]
         swept = .5 * (swing * score).sum(-1) * self._allowed(context, params)
         terms = torch.stack((stance, unsupported, swept), dim=-1)
-        return terms * values_like(terms, self.weights)
+        result = terms * values_like(terms, self.weights)
+        return result if history is None else (result, following)

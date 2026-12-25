@@ -135,7 +135,14 @@ def track_sonic_anchor_lin_vel_xy(
         ref_speed_lo=ref_speed_lo,
         ref_speed_hi=ref_speed_hi,
     )
-    return _gauss_from_unit_sq((err / sigma.unsqueeze(-1)).square().sum(dim=-1), maha_coef)
+    reward = _gauss_from_unit_sq((err / sigma.unsqueeze(-1)).square().sum(dim=-1), maha_coef)
+    if hasattr(env, "landing_history"):
+        from triview.training.landing import progress_deficit
+        term = env.termination_manager.get_term_cfg("persistent_path_no_progress").func
+        older = term.reference_xy_history[(term.history_index - 11) % term.history_length]
+        reward = reward - progress_deficit(cmd.anchor_pos_w[:, :2], cmd.robot_anchor_pos_w[:, :2],
+                                            older, err, term.valid_steps >= 11)
+    return reward
 
 
 def track_anchor_ori_neg_gaussian(

@@ -47,6 +47,7 @@ class CompactBatch:
     base_action: torch.Tensor | None = None
     residual_velocity: torch.Tensor | None = None
     body_contact: torch.Tensor | None = None
+    last_group_impulse: torch.Tensor | None = None
     anchor_update: torch.Tensor | None = None
     sonic_only: torch.Tensor | None = None
 
@@ -207,17 +208,17 @@ def source_wrench_losses(predicted, batch, mask, config, ratio, minimum):
     return losses
 
 
-def stumble_supervision(normal, measured, ratio, minimum):
+def stumble_supervision(normal, measured, ratio, minimum, *, boundary_only=False):
     """Emphasize missed side impacts at the exact terrain-dependent boundary."""
     def margin(force):
         xy = force[..., :2].norm(dim=-1)
         bound = (ratio * force[..., 2].abs()).clamp_min(minimum)
         return torch.log1p(xy) - torch.log1p(bound)
     pred, target = margin(normal), margin(measured)
-    # Only push as far as the measured margin (at most a factor of two).
-    # Within-class regression of large impulses is already handled by the wrench loss.
     limit = target.clamp(-math.log(2.), math.log(2.))
-    hinge = torch.where(target > 0., 4. * (limit - pred).relu(), (pred - limit).relu())
+    # The shared impulse head has direct load supervision. Penalize only false alarms on negatives.
+    negative = pred.relu() if boundary_only else (pred - limit).relu()
+    hinge = torch.where(target > 0., 4. * (limit - pred).relu(), negative)
     return hinge.mean(-1)
 
 

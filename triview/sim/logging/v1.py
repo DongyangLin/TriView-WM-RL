@@ -53,6 +53,10 @@ class V1Metrics:
         if self.sonic is not None:
             self.episode_return = torch.zeros_like(self.sonic, dtype=torch.float32)
         self.net_return = torch.zeros_like(self.episode_return) if self.sonic is not None else None
+        if (getattr(runner.config, "v15", False) or getattr(runner.config, "v16", False)):
+            from triview.sonic.joint_residual import G1_29DOF_JOINT_ORDER
+            self.wrists = [G1_29DOF_JOINT_ORDER.index(f"{side}_wrist_pitch_joint") for side in ("left", "right")]
+            self.terrain_names = runner.task.physics_rewards.terrain_names
         self.flat = runner.task.physics_rewards.terrain_names.index("flat")
         self.previous = None
         self.rows = []
@@ -110,6 +114,19 @@ class V1Metrics:
             levels = runner.env.native_scene.terrain.max_terrain_level
             # Curriculum may already have moved ended lanes before this callback.
             level = (context["terrain"][:, 0] * max(levels - 1, 1)).round()
+            if hasattr(self, "wrists"):
+                done = ended & ~self.sonic
+                for side, index in zip(("left", "right"), self.wrists):
+                    wrist = decision.residual[:, index]
+                    values[f"train/{side}_wrist_pitch_bias"] = (wrist, valid & ~self.sonic)
+                    values[f"train/{side}_wrist_pitch_energy"] = (wrist.square(), valid & ~self.sonic)
+                terrain = context["terrain"][:, 1:].argmax(-1)
+                for i, name in enumerate(self.terrain_names):
+                    if "stair" in name or "grid" in name:
+                        mask = done & (terrain == i)
+                        for key, item in (("success", timeout & ~terminated), ("fall", fall),
+                                          ("no_progress", progress), ("net_return", net_total)):
+                            values[f"train/{name}/{key}"] = (item, mask)
             for group, members in (("sonic", self.sonic), ("train", ~self.sonic)):
                 done = ended & members
                 values[group + "/success"] = (timeout & ~terminated, done)

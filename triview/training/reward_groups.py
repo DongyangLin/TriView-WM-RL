@@ -46,3 +46,20 @@ def smoothness(action, residual, previous, anchor, slow, weights):
         weights[0] * (action - previous).square().sum(-1)
         + weights[1] * (residual - anchor).square().sum(-1) * slow
     )
+
+
+def safety_reward(components, names):
+    groups = grouped_rewards(components, names)
+    return groups[..., 1] + groups[..., 2]
+
+
+def safety_return(rewards, valid, terminal, gamma=.99):
+    """Batch-major 32-step window, inclusive terminal, no tail or pure-timeout bootstrap."""
+    if rewards.shape[-1] != 32:
+        raise ValueError("Safety targets require a 32-step window")
+    live = (~terminal[:, :-1]).cumprod(1).bool()
+    used = torch.cat((torch.ones_like(valid[:, :1]), live), 1)
+    keep = (~used | (valid & torch.isfinite(rewards))).all(1)
+    weights = gamma ** torch.arange(32, device=rewards.device)
+    total = (torch.where(used & keep[:, None], rewards, 0.) * weights).sum(1)
+    return total, keep & torch.isfinite(total)

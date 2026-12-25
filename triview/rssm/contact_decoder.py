@@ -149,3 +149,169 @@ class ContactDecoder(nn.Module):
         normals = torch.where(finite[:, None, None, None], c.normal, 0.0)
         force = combine(distribute(loads, self.score(points).squeeze(-1), normals, mask, self.dt))
         return force, finite & torch.isfinite(force).flatten(1).all(-1)
+
+
+LAYOUT = dict(actor_layout="four_branch_history10", contact_layout="external_group_impulse_v2")
+
+
+V15_LAYOUT = dict(
+    LAYOUT, actor_layout="single_frame_no_command_458", actor_hidden_dims=(1024, 1024, 512, 256),
+    isolate_contact=True, online_rollout_steps=4, value_layout="safety_q_closed_loop4",
+)
+
+
+def table_hash(table):
+    import hashlib
+    import json
+
+    content = {k: v for k, v in table.items() if k != "hash"}
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
+def validate_layout(metadata, *, controller_only=False):
+    cfg = metadata["dynamics_config"]
+    table = metadata.get("group_table", {})
+    # Legacy v1.14 controllers share the deployment contract, but the WM and Replay do not.
+    version = metadata.get("runner_version", 14)
+    if version not in (14, 15, 16):
+        raise ValueError("External contact layout requires v1.14 or v1.15")
+    if version == 14 and any(cfg.get(k) for k in V15_LAYOUT.keys() - LAYOUT.keys()):
+        raise ValueError("A v1.14 controller cannot contain a v1.15 head or update layout")
+    if version in (15, 16):
+        options = metadata.get("config", {})
+        value = metadata.get("action_value", {})
+        if version == 16:
+            if (not cfg.get("response_prior") or not metadata.get("response_prior")
+                    or metadata.get("reward_layout") != "progress_support_settle_v16"
+                    or metadata.get("curriculum") != "stratified_start_v1"
+                    or metadata.get("layout", {}).get("version") != "triview_v16_landing"):
+                raise ValueError("Invalid v1.16 S+D+R+C layout")
+        elif cfg.get("response_prior"):
+            raise ValueError("v1.16 dynamics require a v1.16 checkpoint")
+        if (not options.get(f"v{version}") or options.get("v16" if version == 15 else "v15") or options.get("v14") or metadata.get("actor_lr_scale") != .5
+                or options.get("actor_lr_scale") != .5 or cfg.get("forecast_steps") != 1
+                or not cfg.get("student_depth") or not cfg.get("action_value")
+                or (cfg.get("memory_dim"), cfg.get("latent_dim")) != (192, 48)
+                or value.get("layout") != V15_LAYOUT["value_layout"] or value.get("horizon") != 32
+                or value.get("groups") != ("interaction", "stability") or value.get("gamma") != .99
+                or value.get("bootstrap") is not False):
+            raise ValueError("Invalid v1.15 single-frame policy or learning rate")
+    legacy = version == 14 and controller_only and metadata.get("contact_layout") == "last_group_impulse_v1"
+    expected = dict(LAYOUT, contact_layout="last_group_impulse_v1") if legacy else LAYOUT
+    if version in (15, 16):
+        expected = V15_LAYOUT
+    if (
+        any(metadata.get(k) != v or cfg.get(k) != v for k, v in expected.items())
+        or not table
+        or (not legacy and (
+            table.get("scope") != "external"
+            or table.get("keys") != [(name, kind) for name in cfg["regions"] for kind in ("support", "side")]
+        ))
+        or table.get("hash") != table_hash(table)
+        or metadata.get("group_hash") != table["hash"]
+        or (cfg.get("contact_spec") or {}).get("group_hash") != metadata["group_hash"]
+    ):
+        raise ValueError(
+            "Expected external-only impulses, matching Newton group table and versioned Actor"
+        )
+
+
+class GroupPrediction(NamedTuple):
+    raw: torch.Tensor
+    impulse: torch.Tensor
+    visible: torch.Tensor
+    force: torch.Tensor
+    regions: torch.Tensor
+    group_ids: torch.Tensor
+    coverage: torch.Tensor
+    strata: torch.Tensor
+    support: torch.Tensor | None = None
+
+
+def encode_impulse(x):
+    return torch.log1p(x.clamp_max(5.0)) + (x - 5.0).relu() / 6.0
+
+
+def decode_impulse(raw, visible):
+    # At zero take the right derivative. Below zero only the narrow surrogate passes gradients.
+    slope = (1.0 + raw.detach() / 0.01).clamp(0.0, 1.0)
+    u = torch.where(raw >= 0.0, raw, slope * (raw - raw.detach()))
+    cutoff = 1.791759469228055  # log(6)
+    value = torch.expm1(u.clamp_max(cutoff)) + 6.0 * (u - cutoff).relu()
+    return torch.where(visible, value, 0.0)
+
+
+def pool_witnesses(points, scores, gap, closing, mask):
+    logits = scores - gap / 0.005 + closing / 0.5
+    weights = logits.unsqueeze(-2).masked_fill(~mask, torch.finfo(scores.dtype).min).softmax(-1) * mask
+    visible = mask.any(-1)
+    nearest = gap.unsqueeze(-2).masked_fill(~mask, torch.inf).amin(-1)
+    approach = closing.unsqueeze(-2).masked_fill(~mask, 0.0).amax(-1)
+    stats = torch.stack((torch.where(visible, nearest / 0.04, 0.0), approach, visible.to(gap)), -1)
+    return torch.cat((weights @ points, stats), -1), weights, visible
+
+
+class GroupDecoder(nn.Module):
+    """One shared regressor for any number of external support and side groups."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        from .contact_geometry import RegionGeometry
+
+        self.geometry = RegionGeometry(cfg)
+        self.dt, self.steps = cfg.physics_dt, cfg.substeps
+        self.projection = nn.Linear(1024 + 35, 24)
+        self.region = nn.Embedding(len(cfg.regions), 4)
+        self.kind = nn.Embedding(2, 4)
+        self.point = nn.Sequential(nn.Linear(48, 64), nn.SiLU(), nn.Linear(64, 64), nn.SiLU())
+        self.score = nn.Linear(64, 1)
+        self.loads = nn.Sequential(
+            nn.Linear(67, 64), nn.SiLU(), nn.Linear(64, 32), nn.SiLU(), nn.Linear(32, 1)
+        )
+        nn.init.xavier_uniform_(self.loads[-1].weight, gain=0.01)
+        nn.init.zeros_(self.loads[-1].bias)
+        self.register_buffer("families", torch.arange(2), persistent=False)
+
+    def forward(self, task, start, end, xi, hidden, increment):
+        g = self.geometry
+        (gap, normal, lever, velocity, valid), kind = g(task, last_input(start, end, self.dt, self.steps), xi)
+        b, r, k = kind.shape
+        n = r * k
+        heading = yaw_mat(end.rotation)
+        vn = (velocity * normal).sum(-1)
+        tangent = velocity - vn[..., None] * normal
+        scalars = torch.stack(
+            (gap / 0.04, vn, (gap + self.dt * vn) / 0.04, task.contact_friction(xi)[:, None].expand_as(vn)),
+            -1,
+        )
+        geometry = torch.cat(
+            (scalars, normal @ heading, lever @ heading / 0.1, velocity @ heading, tangent @ heading), -1
+        )
+        finite = torch.isfinite(geometry).flatten(1).all(-1)
+        geometry = torch.where(finite[:, None, None], geometry, 0.0)
+        normal = torch.where(finite[:, None, None], normal, 0.0)
+        valid = valid & finite[:, None]
+        context = self.projection(torch.cat((hidden, increment), -1))[:, None]
+        region = self.region(g.regions).repeat_interleave(k, 0)
+        grid = self.point(torch.cat((
+            geometry, context.expand(-1, n, -1), region.expand(b, -1, -1), self.kind(kind.flatten(1))
+        ), -1)).reshape(b, r, k, -1)
+        mask = (kind.unsqueeze(-2) == self.families[:, None]) & valid.reshape(b, r, 1, k)
+        pooled, alpha, visible = pool_witnesses(
+            grid, self.score(grid).squeeze(-1),
+            torch.where(finite[:, None], gap, 0.0).reshape(b, r, k),
+            torch.where(finite[:, None], (-vn).relu(), 0.0).reshape(b, r, k),
+            mask,
+        )
+        visible = visible.flatten(1)
+        raw = self.loads(pooled.flatten(1, 2)).squeeze(-1)
+        finite = finite & torch.isfinite(raw).all(-1)
+        raw = torch.where(visible & finite[:, None], raw, 0.0)
+        impulse = decode_impulse(raw, visible)
+        directions = alpha @ normal.reshape(b, r, k, 3)
+        forces = directions * (impulse / self.dt).reshape(b, r, 2, 1)
+        force = forces.sum(2)
+        prediction = GroupPrediction(
+            raw, impulse, visible, force, g.regions, g.group_ids, g.coverage, g.strata, forces[:, :, 0]
+        )
+        return prediction, finite & torch.isfinite(force).flatten(1).all(-1)

@@ -98,13 +98,18 @@ class CompactPhysicsReader:
 
 
 class CompactReplayAdapter:
-    def __init__(self,env,*,height_query,scene_fingerprint,urdf,mesh_mode=False):
+    def __init__(self,env,*,height_query,scene_fingerprint,urdf,mesh_mode=False,v16=False):
         self.urdf = urdf
         self.env=env;self.command=env.reference;self.scene_fingerprint=scene_fingerprint
         snapshot=SnapshotAdapter(env,physics_context=env.physics_context,height_query=height_query,scene_fingerprint=scene_fingerprint)
         snapshot.read()
         engine=snapshot.build_hybrid_reward(urdf)
         self.layout=CompactLayout(tuple(env.reward_manager.active_terms), version="triview_rssm_native_foot_contacts" if mesh_mode else compat.HEIGHTFIELD_LAYOUT)
+        if v16:
+            if not mesh_mode:
+                raise ValueError("v1.16 needs triangle mesh support queries")
+            self.layout=CompactLayout(self.layout.reward_names, version="triview_v16_landing")
+            env.landing_history = torch.zeros(env.num_envs, 2, 8, device=env.device)
         self.physics_reader=CompactPhysicsReader(env);self.physics=self.physics_reader.codec
         self.pelvis_id=engine.anchor_index
         self.foot_ref_ids=engine.ref_foot_indices;self.foot_body_ids=engine.foot_indices
@@ -123,6 +128,8 @@ class CompactReplayAdapter:
         self.task.grounded_terrain = TerrainRewardModel(
             env, height_query, engine.kinematics.body_names, self.pelvis_id, self.foot_body_ids, urdf, mesh_mode=mesh_mode
         )
+        if v16:
+            env.landing_terrain = self.task.grounded_terrain
         from triview.sim.rewards.grounded_physics import PhysicsRewardModel
         terrain_names=tuple(env.native_scene.terrain.cfg.terrain_generator.sub_terrains)
         self.task.physics_rewards=PhysicsRewardModel(env.reward_manager,env.step_dt,terrain_names)
@@ -180,6 +187,7 @@ class CompactReplayAdapter:
         from triview.sim.rewards.state import _SIDECAR_STATE_NAMES
         sidecar=torch.stack([getattr(e,name,torch.zeros(n,2,device=e.device)) for name in _SIDECAR_STATE_NAMES],-1)
         memory=self.layout.pack_memory({'previous_action':e.action_manager.action,'previous_residual':e._last_meta_action,
+            **({"landing": e.landing_history} if self.layout.landing else {}),
             'sidecar':sidecar,'foot_timers':timers,'path_progress':self.progress_reader(),
             'episode_clock':torch.stack((e.episode_length_buf.float(),torch.full_like(c.time_steps,e.max_episode_length,dtype=torch.float32),
                 (c.motion_num_steps-c.motion_start_time_steps-c.time_steps).float()),-1)})
@@ -192,7 +200,8 @@ class CompactReplayAdapter:
         latest_total_forces = contact.net_total_forces_w[:, self.foot_sensor_ids]
         total_contact = (latest_total_forces.norm(dim=-1) > 1.0).to(total_forces)
         # The sensor reports an aggregate resultant; positive upward normal is the support label proxy.
-        support_contact = (forces[..., 2] > 1.0).to(total_forces)
+        support = contact.support_forces_w[:, self.foot_sensor_ids] if hasattr(contact, "support_forces_w") else forces
+        support_contact = (support[..., 2] > 1.0).to(total_forces)
         auxiliary = torch.cat((confidence, timers.flatten(1), local_forces.flatten(1), peak_contacts, ankle_acceleration,
                                total_forces.flatten(1), total_contact, support_contact), dim=-1)
         state=flatten_state(state)
@@ -238,8 +247,16 @@ class CompactReplayAdapter:
         physical = self.task.physics_rewards(
             bodies, self.foot_body_ids, forces, measured[:, 16:split], measured[:, split:sensor_end],
             context['terrain'], smooth=False,
+            support_norm=getattr(self, "v1_targets", {}).get("last_support_norm"),
         )
-        geometry = self.task.grounded_terrain(state, bodies, context, forces, measured[:, 2:10].reshape(-1, 2, 4))
+        options = {}
+        if self.layout.landing:
+            manager = self.env.termination_manager
+            options.update(history=self._initial_landing, support_norm=self.v1_targets["last_support_norm"],
+                           failure=manager.terminated & ~manager.time_outs)
+        geometry = self.task.grounded_terrain(state, bodies, context, forces, measured[:, 2:10].reshape(-1, 2, 4), **options)
+        if self.layout.landing:
+            geometry, _ = geometry
         names = (*self.task.physics_rewards.names, *self.task.grounded_terrain.names)
         expected = components[:, [self.layout.reward_names.index(name) for name in names]]
         errors = (torch.cat((physical, geometry), -1) - expected)[valid].abs().amax(0).tolist()
@@ -314,7 +331,9 @@ class CompactReplayAdapter:
                   self.layout.memory(after.memory[indices])['previous_action'],
                   self.layout.memory(after.memory[indices])['previous_residual'])
         model = MeasuredSensors()
-        prediction = CompactPrediction(state, physical, state.position.new_empty((len(indices), 0)))
+        support = getattr(self, "v1_targets", {}).get("last_support_norm")
+        prediction = CompactPrediction(state, physical, state.position.new_empty((len(indices), 0)),
+                                       support_norm=None if support is None else support[indices])
         hard = self.task.step(model, prediction, *inputs, smooth=False)
         # Event-based touchdown uses the measured substep contact clock.
         soft_prediction = prediction if self.event_touchdown else prediction._replace(
@@ -361,6 +380,8 @@ class CompactReplayAdapter:
         self._original_compute=self.env.reward_manager.compute
         def compute(dt):
             if self.capture is not None:raise RuntimeError('Duplicate compact reward capture')
+            if self.layout.landing and self.reward_audit is None:
+                self._initial_landing = self.env.landing_history.clone()
             reward=self._original_compute(dt)
             snapshot=self.read();invalid=self.env._wm_snapshot_invalid
             self.env._wm_numerical_invalid |= invalid;self.env.termination_manager.terminated |= invalid
@@ -377,6 +398,9 @@ class CompactReplayAdapter:
                 self.v1_targets = dict(timeout=self.env.termination_manager.time_outs.clone(),
                                        body_contact=contact_targets(recorder.value, unflatten_state(snapshot.state).rotation),
                                        contact_object_bits=recorder.object_bits)
+                if hasattr(recorder, "groups"):
+                    self.v1_targets["last_group_impulse"] = recorder.groups.value
+                    self.v1_targets["last_support_norm"] = recorder.groups.support[:, recorder.foot_regions].norm(dim=-1)
                 if not hasattr(terrain, "student"):
                     self.v1_targets["next_depth"] = terrain.camera(
                         data.body_link_pos_w[:, terrain.torso], quat_to_mat(data.body_link_quat_w[:, terrain.torso]))

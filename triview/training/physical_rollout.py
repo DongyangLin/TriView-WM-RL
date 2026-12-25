@@ -18,10 +18,15 @@ def physical_step(model, task, belief, state, memory, xi, context, action, resid
     explicit = getattr(model, "dynamics", None) is not None
     if explicit:
         previous = task.layout.memory(memory)["previous_action"]
-        step = model.dynamics_step(state, previous, action, xi, task, observation=observation)
+        details = [] if getattr(model, "support_rows", None) is not None else None
+        options = {} if details is None else {"details": details}
+        step = model.dynamics_step(state, previous, action, xi, task, observation=observation, **options)
         h = model.sensor.advance(belief, action)
         prediction = model.prediction(step.state, h, step.contact, step.ankle)
         live = live & step.valid
+        if details is not None:
+            support = details[0].support.index_select(1, model.support_rows)
+            prediction = prediction._replace(support_norm=select_lanes(live, support, 0.).norm(dim=-1))
     else:
         prediction = model(belief, state, action, xi, task)
     valid = live & action_ok & state_is_valid(prediction.state)
@@ -171,7 +176,9 @@ def prefix_return(reward, terminal, valid, tail, gamma):
 
 
 def actor_rollout(model, task, policy, critic, provider, start, contexts, config, first_delta, flat_coef,
-                  score_fn=physical_return, residual_scale=1., intervention=None, camera_seed=None, audit=None, start_belief=None, paired=False):
+                  score_fn=physical_return, residual_scale=1., intervention=None, camera_seed=None, audit=None, start_belief=None, paired=False, safety=False):
+    if safety and not paired:
+        raise ValueError("Safety targets are for isolated paired supervision only")
     sensor, terrain = model.sensor, task.grounded_terrain
     cfg = policy.actor.config
     state, m, xi, history = start.state, start.memory, start.physics, start.history
@@ -251,7 +258,11 @@ def actor_rollout(model, task, policy, critic, provider, start, contexts, config
         )
         masks.append(valid)
         times.append(r.timeout & ~r.clip_end)
-        rewards.append(select_lanes(valid, r.total, 0.0))
+        if safety:
+            from .reward_groups import safety_reward
+            rewards.append(safety_reward(r.analytic_components, task.analytic_names))
+        else:
+            rewards.append(select_lanes(valid, r.total, 0.0))
         terminals.append(select_lanes(valid, terminal, 0.0))
         if not paired:
             parts.append(select_lanes(valid, r.analytic_components.detach(), 0.0))
@@ -309,6 +320,10 @@ def actor_rollout(model, task, policy, critic, provider, start, contexts, config
             )
 
     valid, timeout, R, D = map(torch.stack, (masks, times, rewards, terminals))
+    if safety:
+        from .reward_groups import safety_return
+        returns, complete = safety_return(R.T, valid.T, D.T >= .5, config.gamma)
+        return returns, complete, *proposal
     chunks = torch.stack(chunks)
     executed = chunks if single else chunks[:, :, 0]
     if config.control_cost_coef:

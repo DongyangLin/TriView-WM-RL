@@ -12,6 +12,24 @@ def wm_parameters(model):
     return tuple(p for name, p in model.named_parameters() if p.requires_grad and not name.startswith("sensor.value."))
 
 
+def wm_branches(model):
+    """Separate reduction and clipping views without reordering the optimizer or graph."""
+    d = model.dynamics
+    sensor = tuple(p for name, p in model.named_parameters()
+                   if p.requires_grad and not name.startswith(("dynamics.", "sensor.value.")))
+    if not model.config.isolate_contact:
+        return sensor, tuple(d.parameters())
+
+    def params(*modules):
+        return tuple(p for module in modules for p in module.parameters() if p.requires_grad)
+
+    groups = sensor, params(d.trunk, d.increment, d.ankle), params(d.contact_projection, d.contact, d.impulses)
+    flat = sum(groups, ())
+    if len(set(flat)) != len(flat) or set(flat) != set(wm_parameters(model)):
+        raise RuntimeError("WM clipping groups must partition the optimizer parameters")
+    return groups
+
+
 def capture_view(model):
     """Fresh autograd leaves sharing the live parameters and normalizers."""
     view = deepcopy(model)

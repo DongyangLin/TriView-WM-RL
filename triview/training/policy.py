@@ -111,3 +111,30 @@ class ResidualPolicy(nn.Module):
         base = self.base(history, motion_reference)
         residual = self.actor(history[..., -1, :] if actor_proprio is None else actor_proprio, base, geometry)
         return PolicyPrediction(base + self.actor.config.residual_scale * residual, residual, base)
+
+
+class SonicPreview:
+    """SONIC-only state. Always shift from the window known at the real decision."""
+
+    differentiable = True  # FSQ uses its straight-through rounding derivative.
+
+    def __init__(self, base, history, command, frame_skip):
+        self.base, self.history, self.command = base, history, command
+        self.frame_skip = frame_skip
+        self.rotation = None
+
+    def fork(self):
+        def fixed(x):
+            return x.clone() if x.is_inference() else x.detach()
+
+        return SonicPreview(self.base, fixed(self.history), fixed(self.command), self.frame_skip)
+
+    def step(self, frame, k):
+        from triview.rssm.command import shifted_command
+        from triview.rssm.reconstruction import rotation_step
+
+        change = rotation_step(self.history[:, -1, :3], frame[:, :3])
+        self.rotation = change if self.rotation is None else self.rotation @ change
+        self.history = torch.cat((self.history[:, 1:], frame[:, None]), 1)
+        command = shifted_command(self.command, self.rotation, k, self.frame_skip)
+        return self.base(self.history, command)

@@ -29,7 +29,7 @@ def parse_args():
     )
     horizon.add_argument("--max-steps", type=int, help="Cap each clip at this many control steps")
     parser.add_argument("--smoke", action="store_true", help="Check two clips across all 11 terrains")
-    parser.add_argument("--value-step",choices=("bounded","fixed"),help="v1.12/v1.13 Q ascent with a 0.01 RMS cap")
+    parser.add_argument("--value-step",choices=("bounded","fixed"),help="v1.12–v1.15 Q ascent with a 0.01 RMS cap")
     parser.add_argument("--no-value-check",action="store_true",help="Ablation without predicted gain rejection")
     parser.add_argument("--reward-step", type=float, default=0., help="v1.11 one-step Reward Head ascent, RMS action units")
     parser.add_argument("--batch-size", type=int, default=1024)
@@ -45,7 +45,7 @@ def parse_args():
     if not math.isfinite(args.reward_step) or args.reward_step < 0 or (args.reward_step and not args.checkpoint):
         parser.error("--reward-step requires a checkpoint and a finite nonnegative RMS step")
     if args.value_step and (not args.checkpoint or args.reward_step):
-        parser.error("--value-step requires a v1.12/v1.13 checkpoint without --reward-step")
+        parser.error("--value-step requires a v1.12–v1.15 checkpoint without --reward-step")
     if args.no_value_check and not args.value_step:
         parser.error("--no-value-check requires --value-step")
     if args.batch_size < 1:
@@ -84,7 +84,8 @@ def read_batch(path, specs, limits, metadata):
         rows = list(csv.DictReader(stream))
     for row, spec, quota in zip(rows, specs, limits, strict=True):
         expected = dict(metadata, episode_id=spec["episode_id"], executed_step_quota=quota)
-        if any(row.get(k) != str(v) for k, v in expected.items()):
+        # csv.DictWriter serializes None (e.g. uncalibrated value_ref) as an empty field.
+        if any(row.get(k) != ("" if v is None else str(v)) for k, v in expected.items()):
             raise ValueError(f"Incompatible episode or evaluation settings in {path}")
         # Older completed batches predate the action-rate diagnostic.
         row.setdefault("mean_action_rate_l2", "")
@@ -141,11 +142,14 @@ def main():
 
     device = args.device or "cuda:0"
     base = controller = None
+    external_only = False
     if args.sonic:
         base = FrozenSonicBase(args.sonic_base).to(device).eval()
     else:
         saved = torch.load(args.checkpoint, weights_only=True, map_location="cpu", mmap=True)
         controller = load_controller(saved, args.sonic_base).to(device).eval()
+        from triview.rssm.contact_decoder import LAYOUT
+        external_only = saved["metadata"].get("dynamics_config", {}).get("contact_layout") == LAYOUT["contact_layout"]
         if args.reward_step:
             from triview.evaluation.reward_step import CorrectedController
             if saved["metadata"]["runner_version"] != 11:
@@ -171,7 +175,7 @@ def main():
     )
     if args.reward_step:
         metadata.update(policy_action="sensor_reward_ascent", reward_step_rms=args.reward_step)
-    if args.value_step:
+    if args.value_step or hasattr(controller, "adapter"):
         metadata.update(controller.settings())
     if args.max_steps is not None:
         metadata.update(evaluation_horizon_mode="capped_clip", max_steps=args.max_steps)
@@ -195,6 +199,12 @@ def main():
             limits = bank.pin(scene, batch + [batch[-1]] * (n - len(batch)), args.window or args.max_steps is not None)
             if start == 0:
                 env = EvaluationEnv(scene, sim, robot, None, quaternion_ops=qops, motion_bank=bank)
+                if external_only:
+                    from triview.sim.backend.wrench import BodyRecorder
+                    feet = env.reward_manager.get_term_cfg("foot_slip").params["sensor_cfg"].body_ids
+                    undesired = env.reward_manager.get_term_cfg("undesired_contacts").params["sensor_cfg"].body_ids
+                    env.wrench_recorder = BodyRecorder(env, feet, undesired, external_only=True)
+                    metadata["contact_scope"] = "external"
                 if controller is not None and getattr(controller.sensor, "visual", None) is not None:
                     from triview.sim.terrain.student_depth import StudentDepth
                     env.student = StudentDepth(env.camera.query, env.body.body_names, provenance["urdf"])
@@ -208,6 +218,8 @@ def main():
                     # A resumed run may skip earlier batches and their sensor draws.
                     torch.cuda.manual_seed(42 + start)
                 result = env.evaluate(batch, limits, controller, base, metadata)
+                if external_only:
+                    env.wrench_recorder.groups.check()
                 write_rows(path, result)
             rows.extend(read_batch(path, batch, limits[: len(batch)].tolist(), metadata))
             print(f"[eval] {len(rows)}/{len(specs)}  steps={int(limits.max())}", flush=True)

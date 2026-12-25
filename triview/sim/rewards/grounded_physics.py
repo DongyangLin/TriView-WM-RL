@@ -43,7 +43,7 @@ class PhysicsRewardModel:
                 ratio = torch.where(selected, override, ratio)
         return ratio, params["min_xy_force"]
 
-    def __call__(self, bodies, foot_body_ids, foot_forces, peak_contacts, ankle_acceleration, terrain, *, smooth, stumble_weight=None):
+    def __call__(self, bodies, foot_body_ids, foot_forces, peak_contacts, ankle_acceleration, terrain, *, smooth, stumble_weight=None, support_norm=None):
         undesired, accel, _, slip = self.terms
         contact_threshold = undesired.params["threshold"]
         peak_contacts = peak_contacts.clamp_min(0.0)
@@ -56,7 +56,7 @@ class PhysicsRewardModel:
         acceleration = ankle_acceleration.square().sum(-1) * (1.0 - accel.params["cost_atten_alpha"] * level).clamp_min(0.0)
 
         forces = sanitize_nonfinite(foot_forces, nan=0.0, posinf=1e6, neginf=-1e6)
-        norm = forces.norm(dim=-1)
+        norm = forces.norm(dim=-1) if support_norm is None else sanitize_nonfinite(support_norm, nan=0.0, posinf=1e6, neginf=0.0)
         collision = stumble_score(forces, *self.stumble_thresholds(terrain), smooth=smooth, weight=stumble_weight)
 
         force_threshold = slip.params["force_threshold"]

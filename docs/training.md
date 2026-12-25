@@ -25,6 +25,30 @@ python -u scripts/rsl_rl/train.py \
   2>&1 | tee logs/tmux/v1_smoke.log
 ```
 
+### v1.16 分层起步、动作响应、沿程跟踪与落脚支撑
+
+[方案](triview_v16_wm_plan.md)中的 S+D+R+C 由 `--architecture=v1 --v16` 同时启用。沿用下方 v1.12 双卡命令，将 `--v12` 替换为 `--v16`，另取新目录和会话名。正式归档参数见本页末尾。仅从相同版本续训，恢复各 rank 的回放、课程及动作响应辨识进度。v1.15 的 493 维任务记忆不能直接作为 v1.16 的 509 维记忆使用。
+
+- 每卡 768 个普通环境按 12 级分层起步。256 个纯 SONIC 环境继续用平地。前 64 步复用每 8 步的 Newton 正负动作对，合并两卡统计量估计动作响应矩阵和关节速度衰减，随后固定。
+- 在速度跟踪项内对沿参考方向落后且仍在掉速的情况增加扣分。站立支撑门控使用非侧向承载力，落脚后 40–100 ms 按相邻两帧的承载和足底贴合程度结算一次。新增 16 维历史只在训练侧使用。
+- 沿用 v1.15 的单帧 458 维 Actor、29 维残差、四步独立安全头和 H=32。实采与想象均用原生策略。部署包沿用相同接口，保留 v1.16 版本号。
+
+### v1.15 无命令单帧 Actor 与四步安全预测
+
+[方案](triview_v15_wm_plan.md)沿用 v1.14 的外部接触、在线 Critic 和 H=32 完整 BPTT。正式配置沿用下方 v1.12 双卡命令，版本切换为 `--architecture=v1 --v15`，使用新目录和完整版本号，从头训练。命令行保持 `--lr=2e-4`，Actor 自动取余弦调度的 0.5 倍。续训只接收同布局和同学习率系数的 v1.15 检查点。
+
+- 运动与接触只在拟合 WM 时隔离。查看 `wm_sensor_grad_norm`、`wm_dynamics_grad_norm`、`wm_contact_grad_norm` 及各组更新次数。配对冲量梯度仍只更新分组解码器。
+- Actor 用 458 维单帧输入，四层 LayerNorm + SiLU，直接输出当前 29 维残差。前 100 轮观察 `actor_lr`、`actor/update_rms`、`time/actor_probe`、`imagined/residual_t31_over_t0` 和 `global/train/*wrist_pitch*`。
+- 独立 `safety_q_closed_loop4` 只学 Interaction 与 Stability 的 32 步折扣和，保留原奖励中的参考依赖。看 `time/action_value` 和 `action_value/`。训练实采与 Actor 想象都走原生策略。部署默认评分，可按[评测指南](evaluation.md#v115-四步安全评分)启用严格增益修正。
+
+### v1.14 末子步分组冲量与十帧 Residual Actor
+
+沿用 v1.13 的双卡配置，把版本参数换成 `--architecture=v1 --v14`。首次启动使用独立目录，从头采集。续训只接收同一组表、区域配置和布局的检查点，两个布局分别为 `external_group_impulse_v2` 和 `four_branch_history10`。旧版混合接触、四子步试验和 v1.13 存档不能用于本版续训。
+
+- 主环境与配对分支在 Newton 原始接触点分离自碰撞，只监督外部接触，保存第 4 子步全身 28 组法向冲量。普通回放按各卡非空层等权拟合原始输出，系数 1，另按有效转移数跨卡加权。配对冲量只更新接触解码器，沿用响应系数 0.1，有效对数独立全局归并。
+- 默认精解左右脚。切换区域时可用 `--active-contact-regions left_ankle_roll_link right_ankle_roll_link left_knee_link right_knee_link left_wrist_yaw_link right_wrist_yaw_link`。启用的区域共用 67 → 64 → 32 → 1 冲量头。保持原地形任务奖励，手膝接触仍受非期望接触惩罚。
+- 重点查看 `wm_all_impulse/` 各层累计分子与计数、`wm_impulse_response/` 的有限动作差分，以及 `audit/last_contact/`。自然回放按普通组与纯 SONIC 分开统计。固定组取本机 `logs/triview_v1.13_speed_final/rank_0/model_5999.pt` 中的 768 个受罚步，从 776 个单脚正例中选出 752 个纯外部样本，只用于审计。部署无组表依赖，推理修正默认关闭。
+
 ### v1.13 单个在线 Critic 与价值上界
 
 沿用下方 v1.12 双卡命令，将 `--v12` 换为 `--v13`，运行名改为 `triview_v1.13_b2048_seed42`，tmux 会话名用 `triview_v1_13_b2048_seed42`。从头训练或恢复同版本检查点。
@@ -55,10 +79,11 @@ export PYTORCH_ALLOC_CONF=expandable_segments:True
 run_name=triview_v1.12_b2048_seed42
 output=/mnt/disk_2/zikunzhuang/triview_logs
 set -o pipefail
-mkdir -p logs/tmux "$output" &&
+mkdir -p logs/tmux logs/formal "$output" &&
 mkdir "$output/$run_name" &&
 ln -sT "$output/$run_name" "logs/$run_name" &&
-ln -sT "../$run_name" "logs/formal/$run_name" &&
+mkdir "logs/formal/$run_name" &&
+ln -sT "../../$run_name/rank_0" "logs/formal/$run_name/rank_0" &&
 python -u scripts/rsl_rl/train.py \
   --headless --viz none --distributed --nproc_per_node=2 --full-terrain \
   --architecture=v1 --v12 --num_envs=1024 --max-motions=2048 --motion_reload_interval=500 \
@@ -317,7 +342,8 @@ python -u scripts/rsl_rl/train.py \
 
 ## 日志和续训
 
-- `tensorboard --logdir logs/triview` 查看各个运行。每个进程写入自己的 `iterations.jsonl`、`launches.jsonl` 和检查点，双卡目录下有 `rank_0/` 和 `rank_1/`。
+- 正式 TensorBoard 用 `tensorboard --logdir logs/formal`，默认只展示每个主实验的 `rank_0`。双卡主实验在 `logs/formal/<运行名>/` 下只建一个 `rank_0` 软链接，指向 `../../<运行名>/rank_0`。续训复用同一入口，短测、诊断和独立对照分支默认跳过看板目录及链接的创建。
+- 各卡的事件、`iterations.jsonl`、`launches.jsonl` 和检查点仍保存在 `logs/<运行名>/rank_0/` 和 `logs/<运行名>/rank_1/`。续训和逐卡诊断使用原始运行目录。
 - 续训时保持架构、奖励、批量、训练阶段和卡数不变，在原命令中加入 `--resume logs/triview/split_wrench`，并更换控制台日志名。入口会选择两卡都保存过的最新轮次。`--max_iterations` 是包含已训练部分的总轮数。
 - 更新训练配置前先核对 `launches.jsonl`。分支实验应使用新运行名。涉及检查点结构变更时使用对应的显式迁移参数。
 
@@ -700,3 +726,106 @@ v1.13 在同一进程内按顺序复用 WM、响应、配对和 Actor 图的临�
 ### 2026-12-23 · v1.13 优化后对照
 
 `triview_v1.13_time_check` 在 GPU 8、9 从 `triview_v1.13_speed_final/rank_{rank}/model_5999.pt` 恢复到第 6032 轮，`--max_iterations=6033 --archive-iterations 6033`。会话名 `triview_v1_13_time_check`。与上面的 mem_check 对齐第 6003–6031 轮，排除重载轮 6015 后共 28 轮，单轮墙钟均值 3.238 → 2.947 s，WM 1.136 → 1.119 s，Actor-Critic 1.528 → 1.288 s。完整窗口另见 `logs/triview_v1.13_time_check/speed_6000_33.json`。
+
+### 2026-12-23 · v1.14 区域注册与末子步冲量短测
+
+使用 `p-sonic-wm`、种子 42、动作库 `.local/motion_library_v9/train` 和完整地形。输出在 `logs/<运行名>/`，双卡按 `rank_0` 和 `rank_1` 分目录，控制台见 `logs/tmux/<运行名>.log`。tmux 会话把运行名中的点换成下划线。均为独立短测，未加入正式看板。
+
+GPU 8、9 从头验证三组。沿用 v1.13 命令，启用 `--prefetch-motions`、两类 CUDA Graph 和 `PYTORCH_ALLOC_CONF=expandable_segments:True`，每卡 1,024 环境、2,048 条动作，WM 512×8 每轮 10 次，Actor 全局 2,048，H=32。三组共同参数为 `--max_iterations=14 --buffer_steps=200 --warmup_steps=200 --wm_only_iters=0 --motion_reload_interval=10 --archive-iterations 1 10 14 --stumble_coef=2.0 --response-coef=.1 --response-epsilon=.03`。基线来自提交 `96b7837`，仅换 Actor 的对照在隔离代码副本中运行。三组 `--v1-audit-every` 分别为 10、0、14。
+
+统计 rank 0 同一组轮次的墙钟间隔，剔除预热与图捕获、存档、重载、审计。普通轮取第 2–7、11、12 轮，共 8 轮。配对更新指动作价值配对，第 8 轮只有 1 个样本。每 8 个采集步的 Newton 正负扰动按原频率保留在普通轮中。WM 与 Actor-Critic 两列为普通轮均值，显存列为两卡整个短测的整卡采样极值，包含各自的审计开销。
+
+| 运行名 | 普通轮 s | 配对轮 s | WM s | Actor-Critic s | 峰值 / 最低余量 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `triview_v1.14_control_base` · v1.13 | 2.878 | 3.264 | 1.086 | 1.297 | 22,773 / 1,309 |
+| `triview_v1.14_control_large` · v1.13 换十帧 Actor | 2.937 | 3.275 | 1.068 | 1.498 | 18,130 / 5,952 |
+| `triview_v1.14_last` · 默认双足 | 2.973 | 3.366 | 1.080 | 1.497 | 18,450 / 5,632 |
+
+v1.13 在 8 个普通轮里有 6 轮保留第二张 Actor 图。两组大 Actor 的可用空间未达到 7.25 GiB，沿用分批重计算。含配对更新的 9 轮墙钟均值分别为 2.921、2.975、3.017 秒。各组每卡完成 WM 140、Actor 14、Critic 280 次更新。v1.14 的首末轮审计通过，常规回放每卡实际占用约 2.37 GiB。短窗口不代表长训吞吐。
+
+GPU 3 的 `triview_v1.14_regions` 首次检查发现采集器初始化顺序问题，修复后 `triview_v1.14_regions2` 以 64 环境、128 动作、48 步回放和预热、WM 32、Actor 64、双足双膝双腕运行两轮，未修改非期望接触奖励。默认双足从全身 117 组中精解 7 组，六区域检查精解 59 组。使用 v1.13 第 5999 轮固定主干和 1,024 个实采转移，增量、积分终点、踝加速度、未覆盖通道逐值一致。
+
+默认双足第 0 轮检查点在 RTX 4090 上比较 eager 与 CUDA Graph，批量 16。WM 四次对照、Actor 两次对照、三路配对梯度对照均通过，含空批和十帧历史梯度。普通与可选价值修正导出均通过连续输入重载验证。完整普通控制器单样本预热 50 步、计时 500 步，eager 和 CUDA Graph 的 P99 分别为 3.282 和 0.447 ms，均无超过 20 ms 的样本。只计设备上控制器，不含真实相机和通信。报告见 `logs/analysis/v1_14_1223/last_0/`。
+
+#### 断点恢复、显存和早期接触信号
+
+同日 GPU 8、9 使用 `triview_v1_14_last_resume`，运行名 `triview_v1.14_last_resume`。沿用上面的双足配置，改为 `--resume "$output/triview_v1.14_last/rank_{rank}/model_13.pt" --max_iterations=34 --archive-iterations 34 --v1-audit-every=0`。两卡从第 14 轮恢复，跨过第 20、30 轮动作库重载，生成 `logs/triview_v1.14_last_resume/rank_{0,1}/model_33.pt`。每卡追加 WM 200、Actor 20、Critic 400 次更新。无 OOM、非有限损失、无效深度或数值重置。12 个普通轮均值 2.957 秒。第 16 轮包含恢复后的首次配对采集和图捕获，共 33.83 秒。第 30 轮等待动作预取，rank 0 重载耗时 43.17 秒。
+
+第 15 轮两卡在剩余 7.68、7.72 GiB 时捕获第二张 Actor 图，最低空闲量降至 301 MiB，触发释放。续训峰值为 23,781 MiB。短测后仅将十帧 Actor 的准入余量调至 9.5 GiB，保留两批重计算和主图。此调整已用实测余量做边界测试，未重跑完整双卡续训。三组 14 轮和追加 20 轮的分项报告见 `logs/analysis/v1_14_1223/triview_v1.14_*.json`。
+
+第 33 轮固定 776 个单脚正例中，742 个有侧向候选。原始量中位数 −0.000272，最大值 −0.000026，解码侧向冲量均值为零，门控前后均为零命中。侧向冲量代理梯度范数均值约 5.9×10⁻⁶，水平合力范数和磕碰奖励对动作的梯度在 768 个步上仍全部为零。两卡自然普通组共 307,200 条转移，42 个磕碰脚正例全部漏掉，21 个真实侧向载荷组中有 2 个缺候选，双卡竖直力偏差分别为 −165.0、−166.1 N。按当前结果，侧向响应与支撑力均未通过有效性检查。未启动正式训练，未做完整 Newton 任务测评。
+
+#### 2026-12-23 · v1.14 负例 Hinge 与第二张 Actor 图准入复测
+
+`triview_v1.14_hinge` 在 tmux 会话 `triview_v1_14_hinge` 使用 GPU 8、9。沿用上述双足短测的种子 42、动作库 `.local/motion_library_v9/train`、完整地形、每卡 1,024 环境和 2,048 条动作、WM 512×8 每轮 10 次、Actor 全局 2,048、H=32、预取及每 10 轮动作重载。仅改变 v1.14 分组冲量头的 WM 磕碰辅助损失，负例使用 `relu(pred)`，保留正例 4 倍项及 `--stumble_coef=2.0`。门控、奖励、配对、初始化和十帧 Actor 保持不变。沿用十帧 Actor 的 9.5 GiB 第二张图准入门槛。
+
+两段均使用 `--v1-audit-every=0 --checkpoint_keep=0`。从零运行 `--max_iterations=34 --archive-iterations 1 11 34`，成功退出并确认两卡均写出第 33 轮存档后，在同目录执行 `--resume "$output/triview_v1.14_hinge/rank_{rank}/model_33.pt" --max_iterations=100 --archive-iterations 100`。续训恢复训练状态和回放，重建仿真环境。到第 99 轮自然结束。控制台见 `logs/tmux/triview_v1.14_hinge{,_resume33}.log`。双卡存档与逐秒整卡显存采样见 `logs/triview_v1.14_hinge/`。独立会话 `triview_v1_14_hinge_audit` 按第 0、10、33、99 轮存档更新 `logs/analysis/v1_14_hinge/report.md`，普通组按双卡满回放统计，固定队列按同一份 776 个正例统计。短测不加入正式训练看板。
+
+旧第 33 轮离线样本的输出偏置加 0.0003 时，rank 0 的 Hinge 梯度范数从 28.0965 降至 0，冲量直接监督仍为 0.2004。新短测第 0 至 10 轮，普通组平均预测竖直力由 0.54 升至 65.35 N，有载支撑冲量 MAE 由 1.4324 降至 1.0482 N·s。第 10 轮空载脚预测合力均值为 51.00 N，28 个真实磕碰中门控前命中 15、误报 290，门控后命中 0、误报 7。第 1 轮准入检查剩余 6.79 GiB，第 10 和 20 轮重载后为 6.50–6.64 GiB，双卡均跳过第二张图。此阶段的接触精度仍不足以支持正式长训。
+
+第 33 轮已完成，双卡均写出 `model_33.pt`。固定队列门控前后命中 324 / 35，768 条转移中 303 条奖励动作梯度范数低于 1e-8。普通组 614,400 个脚样本中，预测与真实竖直力均值为 142.01 / 164.29 N，支撑 MAE 为 0.5816 N·s，空载脚预测合力均值为 45.75 N。39 个真实磕碰中，门控前命中 31、误报 298，按概率大于 0.5 统计则命中 0、误报 3。真实正例门控概率中位数为 0.0948，连续罚分覆盖为 7.19%。同一检查点重算普通组配对回放，冲量与水平力差分同向比例分别为 64.72% 和 12.19%。前 34 轮跨过三次动作重载，未启用第二张图，整卡逐秒采样最低余量为 5,236 MiB，无非有限主损失、递归异常、无效深度或数值重置。
+
+固定旧第 33 轮两卡的同一批 614,400 个脚样本做对照，旧、新第 33 轮模型的竖直力 MAE 分别为 165.58、83.35 N，支撑 MAE 分别为 1.5148、0.6181 N·s。42 个磕碰正例中新模型门控前命中 24、误报 288，门控后命中 1、误报 10。旧模型两项均为零。两次训练的恢复时点不同，此对照固定了评估样本，训练轨迹仍有差异。详见 `logs/analysis/v1_14_hinge/33_matched.json`。
+
+两卡从第 34 轮恢复，第 35 轮检查空闲量为 7.549 和 7.583 GiB，均介于旧门槛 7.25 GiB 与新门槛 9.5 GiB 之间，实际均跳过第二张 Actor 图，保留主图和分批重计算。第 36 轮完成了恢复后的首次配对更新。
+
+#### 2026-12-23 · v1.14 外部接触回归
+
+GPU 8 的 `triview_v1_14_external_check` 会话在 `p-sonic-wm` 中从头运行 `triview_v1.14_external_check`，使用种子 42、动作库 `.local/motion_library_v9/train`、完整地形、默认双足、WM 和 Actor CUDA Graph。沿用上面的 Hinge 短测配置，单卡去掉分布式参数和动作预取，改为 `--num_envs=64 --max-motions=128 --buffer_steps=48 --warmup_steps=48 --wm_batch=32 --pi_batch=64 --max_iterations=2 --archive-iterations 1 2 --v1-audit-every=10`。保留 H=32、WM 窗口 8、每轮 10 次更新和 Newton 配对。控制台见 `logs/tmux/triview_v1.14_external_check.log`，存档与实采校验见 `logs/triview_v1.14_external_check/`。
+
+新接触布局 `external_group_impulse_v2` 从原始接触点分离外力和自碰撞。两轮 3,200 条转移正常结束，共 20 次 WM 更新。无数值重置、递归异常或无效深度。主 Replay 每步 28 个冲量，配对存档每侧 28 个，精解双足 4 组。独立记录自碰撞点 3,176 个。外力和自碰撞力相加后对照 Newton 原生传感器，总力和法向力最大误差分别为 0.000244 和 0.000488 N。首批实测输入复算磕碰、滑移、非预期接触三项误差均为零。用 FK 重建的分阶段校验中，滑移最大奖励误差约 4.33×10⁻⁶。历史 776 个磕碰脚中剔除 24 个非纯地形样本，保留 752 个。
+
+第 1 轮检查点在 GPU 8 用批量 16 做 eager 与 CUDA Graph 对照，结果见 `logs/analysis/v1_14_external_check/{wm,actor}.json`。控制器导出后重载验证通过。旧版 v1.14 允许单独加载控制器，禁止恢复混合接触监督的训练状态。此回归只验证采集、更新和奖励一致性，未进行正式长训或任务收益评测。
+
+
+### 2026-12-23 · v1.14 外部接触正式长训
+
+21:10 CST 在 GPU 8、9 上启动 `triview_v1.14_b2048_seed42`，tmux 会话为 `triview_v1_14_b2048_seed42`。使用 `p-sonic-wm`、动作库 `.local/motion_library_v9/train`、种子 42 和完整地形。从头训练 30,000 轮，轮次 0–29,999。沿用本页 v1.12 双卡命令，替换为 `--architecture=v1 --v14` 和上述运行名，指定 `--archive-iterations 1 34 100 500 1000 2000 5000 10000 15000 20000 30000`。额外保存第 0、33、99 轮。每 500 轮存档、同步审计及重载动作，`--checkpoint_keep=0` 保留全部存档。
+
+每卡 1,024 环境、2,048 条动作，初始采集 9 步，设备回放容量 200 步，`--wm_only_iters=0`。WM 每卡 512×8、每轮 10 次更新，全局 Actor 批量 2,048，H=32，UTD 0.4。使用外部接触布局、双足 4 组精解、十帧 Actor、在线 Critic、WM 和 Actor CUDA Graph。控制台见 `logs/tmux/triview_v1.14_b2048_seed42.log`，存档、逐轮指标和事件见 `logs/triview_v1.14_b2048_seed42/rank_{0,1}/`。正式看板通过 `logs/formal/triview_v1.14_b2048_seed42` 读取。
+
+启动验收已核对两个 rank 的 `model_0.pt`，布局均为 `external_group_impulse_v2`，组表哈希一致，首轮实际预采 9 步。两卡均已执行至第 23 轮，每卡 240 次 WM 更新，两种 CUDA Graph 均已启用。递归异常、无效深度、数值重置均为零。TensorBoard 的 6006 端口已加载两个 rank，每个 rank 各 874 个标量标签。
+
+### 2026-12-24 · v1.15 双卡验收
+
+GPU 8、9，环境 `p-sonic-wm`，动作库 `.local/motion_library_v9/train`，种子 42，完整地形，均使用上方 v1.15 配置与两个训练图，`--checkpoint_keep=0`。输出通过 `logs/<运行名>` 指向外部盘，控制台在 `logs/tmux/`，短测不加入正式看板。
+
+- `triview_v1.15_check` 在会话 `triview_v1_15_check` 从头运行两轮。覆盖参数为 `--num_envs=64 --max-motions=128 --buffer_steps=48 --warmup_steps=48 --wm_batch=32 --pi_batch=128 --motion_reload_interval=2 --checkpoint_every=2 --max_iterations=2 --archive-iterations 2`。首轮两卡分别有 22、25 对有效安全标签。用 `triview_v1_15_check_resume` 在原目录指定 `--resume "$output/$run_name/rank_{rank}/model_1.pt" --max_iterations=4 --archive-iterations 4 --v1-audit-every=4`。第 2 轮重载动作，第 3 轮两卡周期审计均通过，见各 rank 的 `audit_3.json`、`paired_3.json` 和 `iterations.jsonl`。
+- 第 1 轮检查点在批量 16 做 eager 与图执行对照，Actor 梯度相同，WM 最大相对误差 5.4e-11。三条配对响应分支含空批的梯度一致。GPU 7 上用同一检查点测试单机器人 500 周期。完整控制器捕图预热后，仅评分 P50/P99 为 1.40/1.52 ms，有界修正为 3.35/3.40 ms。输入已在设备，含 SONIC、适配器、缓存交接和同步，排除采集传输和首次捕图。见 `logs/analysis/v1_15_check/`。
+- `triview_v1.15_batch_check` 在会话 `triview_v1_15_batch_check` 从头跑正式批量，改用 `--max_iterations=24 --archive-iterations 24`。每卡 1,024 个环境、2,048 条动作、WM 512×8 每轮 10 次，全局 Actor 批量 2,048，回放容量 200，首次采集 9 步。
+
+两卡均完成第 0–23 轮并保存 `model_23.pt`。每卡完成 240 次 WM、24 次 Actor 和 480 次 Critic 更新。非有限损失、数值重置、递归异常和无效深度均为零。两版使用相同的外部接触组表。对照 `triview_v1.14_b2048_seed42` 同轮数据，详见 [短测统计](../logs/analysis/v1_15_check/)。
+
+| 指标 | v1.14 | v1.15 |
+|---|---:|---:|
+| 第 19 轮普通组探索前残差绝对均值 | 1.7067 | 0.0723 |
+| 第 0–23 轮上述均值的最大值 | 1.7067 | 0.0795 |
+| 第 17–22 轮平均墙钟耗时 | 2.792 s | 3.000 s |
+| 同期 WM / Actor-Critic | 1.020 / 1.428 s | 0.961 / 1.366 s |
+| 同期动作价值训练 / Actor 更新幅度诊断 | 22 / 0 ms | 51 / 31 ms |
+| 单卡 PyTorch 峰值分配 / 保留 | 8.39 / 11.89 GiB | 8.32 / 13.57 GiB |
+| 采样时设备最小空闲显存 | 6.01 GiB | 0.63 GiB |
+
+残差在两卡普通组有效转移和 29 个关节上平均，取加噪前的 `proposed_residual`。墙钟每轮取两卡较慢值，阶段时间取两卡平均，诊断时间已计入训练。第 19 轮 rank 1 释放第二张 Actor 图，当轮耗时 4.20 s，已计入均值。正式批量只积累 66 步回放，满回放和动作重载由 48 步小批量短测覆盖。尚需在正式批量下复核满回放显存、长期耗时、策略稳定性和 Newton 实际收益。
+
+### 2026-12-24 · v1.15 正式长训
+
+15:50 CST 在 GPU 8、9 启动 `triview_v1.15_b2048_seed42`，tmux 会话为 `triview_v1_15_b2048_seed42`。使用 `p-sonic-wm`、动作库 `.local/motion_library_v9/train`、种子 42 和完整地形，从第 0 轮训练到第 29,999 轮。沿用本页 v1.12 双卡命令，改用 `--architecture=v1 --v15` 和上述运行名，指定 `--archive-iterations 1 34 100 500 1000 2000 5000 10000 15000 20000 30000`。额外保存第 0、33、99 轮，每 500 轮存档、审计及重载动作，`--checkpoint_keep=0` 保留全部存档。
+
+每卡 1,024 个环境、2,048 条动作，WM 每卡 512×8、每轮更新 10 次，全局 Actor 批量 2,048，H=32，UTD 0.4。回放容量 200 步，初始采集 9 步。启用 WM 和 Actor CUDA Graph，从首轮联合训练，单帧 Actor 初始学习率 1e-4。独立训练四步安全价值头，实采关闭推理修正。
+
+控制台见 `logs/tmux/triview_v1.15_b2048_seed42.log`。两卡存档、指标和事件见 `logs/triview_v1.15_b2048_seed42/rank_{0,1}/`，正式看板入口为 `logs/formal/triview_v1.15_b2048_seed42`。
+
+两卡首轮各完成 10 次 WM 更新，WM 和 Actor 图均已启用。两个 `model_0.pt` 均通过 v1.15 布局校验，回放各 9 步。首轮数值重置、递归异常及无效深度均为零。6006 端口的 TensorBoard 已加载两个 rank，启动核对时各 727 个标量标签。
+
+### 2026-12-25 · v1.15 基线归档与 v1.16 正式训练
+
+v1.15 经授权在完成 25,500 次迭代的检查点写入后停止。两卡最新的 `model_25499.pt` 均可读且通过布局校验，各含 200 步回放。两卡 `iterations.jsonl` 最后一条均为 25498，末轮审计和逐轮指标未确认完整。
+
+启动 v1.16 前清理训练盘 `/mnt/disk_2/zikunzhuang/triview_logs` 的 TriView 旧训练检查点，删除 1,069 个路径（含里程碑硬链接），释放约 2.15 TiB。v1.15 正式训练两卡各留 0、33、99、499、999、1499、3499、4999、9999、14999、20499、22999、23499、23999、25499。含 L6 录像用的 23499、各次测试与诊断用权重和最新权重。另保留 v1.15 测试运行，详见[本机清单](../logs/analysis/v1_16_launch/cleanup.json)。旧版日志、视频和评测结果仍在，重跑已清理权重的历史评测需要另找备份。
+
+- [v1.16](triview_v16_wm_plan.md) 先以 `triview_v1.16_check` 做 10 轮双卡启动检查，每卡 64 个环境、128 条动作、WM 32×8，全局 Actor 批量 128。两卡均完成更新和第 9 轮存档，辨识矩阵范数 18.8446、关节衰减 0.2083。第 9 轮 rank 0 适配器已通过导出和多步回读。CPU 全仓回归 413 项通过。
+- 15:08:49 CST 在 GPU 8、9 从头启动 `triview_v1.16_b2048_seed42`，会话 `triview_v1_16_b2048_seed42`。使用 `p-sonic-wm`、动作库 `.local/motion_library_v9/train`、种子 42 和完整地形。沿用 v1.12 双卡命令，使用 `--architecture=v1 --v16` 和上述运行名，归档参数为 `--archive-iterations 1 34 100 500 1000 2000 5000 10000 15000 20000 30000`。每 500 轮保存并重载动作，`--checkpoint_keep=0`。
+- 每卡 1,024 个环境、2,048 条动作、200 步设备回放，预热 9 步。每轮每卡 10 次 WM 更新，每次 512 条 8 步窗口。全局 Actor 批量 2,048，H=32，UTD 0.4，基础学习率 2e−4，Actor 初始 1e−4。关闭额外动作纠正。
+- [正式控制台](../logs/tmux/triview_v1.16_b2048_seed42.log)、[两卡存档和指标](../logs/triview_v1.16_b2048_seed42/)、[正式看板目录](../logs/formal/triview_v1.16_b2048_seed42/)。首批实测输入核对每卡覆盖 1,024 个环境，总奖励最大绝对误差 2.98×10⁻⁸。该检查未覆盖完整落脚窗口和长期策略效果。
+- 两卡 `model_0.pt` 均通过 v1.16 布局校验，实采 9 步。普通组每级恰好 64 个，纯 SONIC 组全部位于 0 级。首批辨识矩阵范数 19.0737，衰减 0.2407，两卡一致，尚在校准。前 10 轮每卡完成 WM 更新 100 次、Actor 更新 10 次，数值重置 0 次。两张 CUDA Graph 均已启用。启动核对时 GPU 8、9 进程分别占用约 18,222、19,316 MiB，6006 的正式看板已加载 rank 0 的 825 个标量标签。

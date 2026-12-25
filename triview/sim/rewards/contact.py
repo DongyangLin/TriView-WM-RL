@@ -182,9 +182,14 @@ def foot_sidecar_stance_support_reward(
         return _finite_reward(
             legal_contact_support_mean(support, expected > 0.5, actual, confidence)
         )
-    actual = _soft_actual_contact(
-        env, sensor_cfg, force_threshold=force_threshold, force_soft_scale=force_soft_scale
-    )
+    if hasattr(env, "landing_history"):
+        from triview.training.landing import support_gate
+        forces = env.scene.sensors[sensor_cfg.name].data.support_forces_w[:, sensor_cfg.body_ids]
+        actual = support_gate(forces.norm(dim=-1), force_threshold, force_soft_scale)
+    else:
+        actual = _soft_actual_contact(
+            env, sensor_cfg, force_threshold=force_threshold, force_soft_scale=force_soft_scale
+        )
     legal = expected * actual
     weight = confidence * expected
     numer = (support * legal * confidence).sum(dim=-1)

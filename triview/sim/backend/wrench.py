@@ -122,17 +122,27 @@ class WrenchRecorder:
         self.samples = 0
 
     def record(self, step):
-        if step == 0:
-            self.value.zero_()
-            if self.sources:
-                self.object_bits.zero_()
-            if self.by_source is not None:
-                self.by_source.zero_()
-        wp.launch(_sum_contacts, dim=self.capacity, inputs=[*self.inputs, step, self.output, *self.extra],
-                  stream=wp.stream_from_torch(torch.cuda.current_stream(self.value.device)))
-        s = self.sensor.data
+        if hasattr(self, "groups"):
+            from .views import SensorDataView
+            self.groups.record(self.inputs[:10], self.capacity, step, self.value)
+            if step == 3:
+                self.sensor.external.update(self.value, self.groups.support)
+            s = SensorDataView(self.sensor.native.data)
+        else:
+            if step == 0:
+                self.value.zero_()
+                if self.sources:
+                    self.object_bits.zero_()
+                if self.by_source is not None:
+                    self.by_source.zero_()
+            wp.launch(_sum_contacts, dim=self.capacity, inputs=[*self.inputs, step, self.output, *self.extra],
+                      stream=wp.stream_from_torch(torch.cuda.current_stream(self.value.device)))
+            s = self.sensor.data
         ref = torch.stack((s.net_total_forces_w, s.net_forces_w), 2).index_select(1, self.feet)
-        diff = (self.value[:, :, step].reshape(*ref.shape[:2], 3, 3)[:, :, ::2] - ref).abs()
+        recorded = self.value[:, :, step].reshape(*ref.shape[:2], 3, 3)[:, :, ::2]
+        if hasattr(self, "groups"):
+            recorded = recorded + self.groups.internal.view_as(ref)
+        diff = (recorded - ref).abs()
         self.max_error = torch.maximum(self.max_error, diff.amax((0, 1, 3)))
         self.samples += ref.shape[0] * ref.shape[1]
         if self.by_source is not None and step == 3:
@@ -201,7 +211,7 @@ def allowed_contact_pairs(env):
 
 class BodyRecorder(WrenchRecorder):
     """Use the same solver-time sign, midpoint and moment convention for every collider."""
-    def __init__(self, env, feet, undesired):
+    def __init__(self, env, feet, undesired, *, external_only=False):
         from newton import ShapeFlags
 
         model = env.sim.physics_manager.get_model()
@@ -213,6 +223,21 @@ class BodyRecorder(WrenchRecorder):
         self.foot_regions = tuple(ids.index(i) for i in feet)
         self.undesired = tuple(ids.index(i) if i in ids else width for i in undesired)
         super().__init__(env, ids)
+        if external_only:
+            from .impulse import ExternalContactData, GroupRecorder
+            if abs(env.physics_dt - 0.005) > 1.e-9:
+                raise ValueError("Expected 200 Hz Newton contact samples")
+            self.groups = GroupRecorder.from_model(
+                model, env.geometry_query.mesh_prim_path, self.names, self.slots, env.num_envs
+            )
+            self.self_points = 0
+            self.self_load = 0.0
+            self.sensor.external = ExternalContactData(self.value, count, self.feet)
+            self.object_bits = self.groups.bits
+            self.sources = dict(version=3, regions=self.names, shapes=shapes, object_bits=["terrain"],
+                                scope="external", frame="destination_pelvis_heading",
+                                origin="substep_link_origin", dt=env.physics_dt)
+            return
         names, keys = contact_objects(model, env.geometry_query.mesh_prim_path)
         self.sources = dict(version=2, regions=self.names, shapes=shapes, object_bits=[*names, "other_static"],
                             frame="destination_pelvis_heading", origin="substep_link_origin", dt=env.physics_dt)
@@ -222,8 +247,24 @@ class BodyRecorder(WrenchRecorder):
                                device=self.inputs[-1].device),
                       wp.from_torch(self.object_bits, dtype=wp.uint64), None, wp.from_torch(self.errors)]
 
+    def drain_self_contacts(self):
+        self.groups.check()
+        points, force = self.groups.stats.tolist()
+        self.groups.stats.zero_()
+        self.self_points += int(points)
+        self.self_load += force
+        return {"diagnostics/self_contact_points": int(points),
+                "diagnostics/self_contact_mean_force_N": force / max(1, points)}
+
     def report(self):
-        if self.errors.item():
+        diagnostics = {}
+        if hasattr(self, "groups"):
+            self.groups.check()
+            count, load = self.groups.stats.tolist()
+            count += self.self_points
+            diagnostics.update(self_contact_points=int(count),
+                               self_contact_mean_force_N=(load + self.self_load) / max(1, count))
+        elif self.errors.item():
             raise RuntimeError("Cross-world contact in Newton body recorder")
         force, normal = self.max_error.tolist()
-        return dict(body_substeps=self.samples, max_force_error_N=force, max_normal_error_N=normal)
+        return dict(body_substeps=self.samples, max_force_error_N=force, max_normal_error_N=normal, **diagnostics)

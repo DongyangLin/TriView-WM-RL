@@ -393,7 +393,8 @@ class EpisodeMetricAccumulator:
         from triview.sim.rewards.terrain import _foot_gaps
 
         forces = foot_force.norm(dim=-1)
-        contact = forces > 15.0
+        support = getattr(cs.data, "support_forces_w", None)
+        contact = (forces if support is None else support[:, contact_ids].norm(dim=-1)) > 15.0
         swing = ~contact
         scanners = [base.scene.sensors[side + "_height_scanner"] for side in ("left", "right")]
         gaps = torch.stack(

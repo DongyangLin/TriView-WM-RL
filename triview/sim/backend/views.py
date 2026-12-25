@@ -118,6 +118,8 @@ class SensorDataView:
 
 
 class SensorView:
+    external = None
+
     def __init__(self, native):
         self.native = native
 
@@ -125,7 +127,7 @@ class SensorView:
     def data(self):
         # Native sensors lazily refresh at .data access. Caching that object
         # bypasses timestamp refresh after physics, reset and terrain moves.
-        return SensorDataView(self.native.data)
+        return self.external if self.external is not None else SensorDataView(self.native.data)
 
     def __getattr__(self, name):
         return getattr(self.native, name)

@@ -30,6 +30,10 @@ def parse_args():
         "--max_iterations", type=int, default=1000, help="Absolute target iteration, including on resume"
     )
     versions = parser.add_mutually_exclusive_group()
+    parser.add_argument("--active-contact-regions", nargs="+", help="v1.14 Newton link names for fine contact decoding")
+    versions.add_argument("--v16", action="store_true", default=None, help="v1.16 stratified terrain, response prior, progress and landing quality")
+    versions.add_argument("--v15", action="store_true", default=None, help="v1.15 command-free Actor and four-step safety Q")
+    versions.add_argument("--v14", action="store_true", default=None, help="v1.14 last-step impulses and ten-frame actor")
     versions.add_argument("--v13", action="store_true", default=None, help="v1.13 bounded online critic and imagined MSE")
     versions.add_argument("--v12", action="store_true", default=None, help="v1.12 full BPTT, contact impulses and sensor action value")
     versions.add_argument("--v11", action="store_true", default=None, help="v1.11 segmented Actor and calibrated Critic")
@@ -38,7 +42,7 @@ def parse_args():
     parser.add_argument("--response-epsilon", type=float, choices=(.01, .03, .05))
     parser.add_argument("--architecture", choices=("film", "v1"), default="film")
     parser.add_argument("--v1-eval", type=Path, help="Frozen V1 checkpoint for matched Newton episodes")
-    parser.add_argument("--value-direction-audit",action="store_true", help="Frozen v1.12/v1.13 action-value interventions")
+    parser.add_argument("--value-direction-audit",action="store_true", help="Frozen v1.12–v1.15 action-value interventions")
     parser.add_argument("--reward-direction-audit", action="store_true",
                         help="Frozen v1.11 sensor Reward Head interventions in Newton")
     parser.add_argument("--eval-steps", type=int, default=1000)
@@ -499,13 +503,21 @@ def training_config(args):
         args.legacy_v7 = origin["runner_version"] == 7
         args.legacy_v8 = origin["runner_version"] == 8
         version = origin["runner_version"]
-        if any(getattr(args, f"v{v}") and version != v for v in (10, 11, 12, 13)):
+        if any(getattr(args, f"v{v}") and version != v for v in (10, 11, 12, 13, 14, 15, 16)):
             raise ValueError("Requested version differs from checkpoint")
+        if version in (14, 15, 16):
+            from triview.rssm.contact_decoder import validate_layout
+            validate_layout(origin)
+            if args.active_contact_regions is None:
+                args.active_contact_regions = origin["config"]["active_contact_regions"]
+        args.v16 = version == 16
+        args.v15 = version == 15
+        args.v14 = version == 14
         args.v13 = version == 13
         args.v12 = version == 12
         args.v11 = version == 11
-        args.v10 = version in (10, 11, 12, 13)
-        if (args.v11 or args.v12 or args.v13) and args.stumble_coef is None:
+        args.v10 = version in (10, 11, 12, 13, 14, 15, 16)
+        if (args.v11 or args.v12 or args.v13 or args.v14 or args.v15 or args.v16) and args.stumble_coef is None:
             args.stumble_coef = origin["dynamics_config"]["stumble_coef"]
         if args.v10:
             for key in ("response_coef", "response_epsilon"):
@@ -579,6 +591,10 @@ def training_config(args):
         for field in fields(TriViewTrainingConfig)
         if hasattr(args, field.name) and getattr(args, field.name) is not None
     }
+    if args.active_contact_regions:
+        if not (args.v14 or args.v15 or args.v16):
+            raise ValueError("--active-contact-regions requires --v14, --v15 or --v16")
+        options["active_contact_regions"] = tuple(args.active_contact_regions)
     options['wm_hidden'] = tuple(args.wm_hidden)
     options['replay_budget_bytes'] = int(args.replay_budget_gib * 1024**3)
     config = TriViewTrainingConfig(**options)
@@ -641,6 +657,19 @@ def launch(args):
     return rank, local_rank, world_size, run_dir
 
 
+def stratify_terrain(terrain, sonic_stride, rank):
+    """One deterministic assignment, before RSI. Preserve columns and the SONIC partition."""
+    import torch
+
+    cols, origins = terrain.terrain_types, terrain.terrain_origins
+    ids = torch.arange(len(cols), device=cols.device)
+    ids = ids[ids % sonic_stride != 0]
+    ids = ids[cols[ids].argsort(stable=True)]
+    levels = (torch.arange(len(ids), device=cols.device) + rank) % len(origins)
+    terrain.terrain_levels[ids] = levels.to(terrain.terrain_levels.dtype)
+    terrain.env_origins[ids] = origins[levels, cols[ids]]
+
+
 def main():
     args, motion_root = parse_args()
     rank, local_rank, world_size, run_dir = launch(args)
@@ -677,14 +706,14 @@ def main():
         flush=True,
     )
     config = training_config(args)
-    if (args.prefetch_motions or args.paired_audit_gpus or args.training_paired_audit) and not config.v13:
-        raise ValueError("Asynchronous training options require v1.13")
+    if (args.prefetch_motions or args.paired_audit_gpus or args.training_paired_audit) and not config.bounded_critic:
+        raise ValueError("Asynchronous training options require v1.13–v1.15")
     motion_bank = MotionBank(
         motion_root,
         args.sonic_root,
         num_envs=args.num_envs,
         device=args.device or "cuda:0",
-        max_motions=args.max_motions, plan=plan, training_storage=config.v13,
+        max_motions=args.max_motions, plan=plan, training_storage=config.bounded_critic,
     )
     motion_bank.pinned_start = bool(args.v1_eval and not args.training_paired_audit)
     robot_cfg, provenance = original_sonic_robot_cfg(args.sonic_root, args.native_asset_cache)
@@ -706,6 +735,8 @@ def main():
         finally:
             random.setstate(python_state)
             np.random.set_state(numpy_state)
+        if config.v16 and not args.v1_eval and not args.resume:
+            stratify_terrain(scene.terrain, 4, rank)
         env = TriViewEnv(
             scene, sim, robot_cfg, None, quaternion_ops=qops, motion_bank=motion_bank, training_features=True,
             sonic_stride=4 if config.v8 and (not args.v1_eval or args.training_paired_audit) else 0,
@@ -713,7 +744,7 @@ def main():
         adapter = CompactReplayAdapter(
             env,
             height_query=env.geometry_query,
-            mesh_mode=True,
+            mesh_mode=True, v16=config.v16,
             scene_fingerprint=fingerprint_terrain_mesh(env.geometry_query),
             urdf=provenance["urdf"],
         )

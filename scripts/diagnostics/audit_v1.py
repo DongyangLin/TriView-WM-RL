@@ -63,6 +63,7 @@ def reconstruction(runner, data, contexts, batch):
             aux[:, 16 : 10 + runner.adapter.sensor_dim],
             state.position,
             normal_contact_force=normal,
+            support_norm=data["last_support_norm"][:, t] if "last_support_norm" in data else None,
             substep_contact=events,
         )
         r = task.step(
@@ -213,6 +214,9 @@ def memory_recovery(runner):
     for name, eligible in groups.items():
         # One deterministic sample per eligible environment, nearest the middle of the ring.
         distance = (ages - replay.size // 2).abs()
+        full_history = getattr(runner.policy, "full_history", False)
+        if full_history:
+            eligible &= ages[:, None] >= steps.clamp_max(9)
         use = eligible.any(0)
         ids = envs[use]
         group = report[name] = {"samples": len(ids)}
@@ -222,12 +226,19 @@ def memory_recovery(runner):
         index = (rows[starts], ids)
         base, command = (data[key][index].to(runner.device) for key in ("base_action", "task_command"))
 
+        if full_history:
+            history = replay.history(starts, ids)["sensor"][..., :93].to(runner.device)
+
         def recover(length):
             prefix, update = replay.filter_prefix(starts, ids, runner.device, length)
             obs = prefix[0][:, -1]
             belief = initial_belief(sensor, prefix)
-            _, residual = runner.policy.actor(sensor, belief, obs[:, :93], command, base)
-            return (belief.memory, belief.latent, residual[:, 0]), prefix[2][:, -1], runner.wm_update_id - update
+            if getattr(runner.policy, "command_free", False):
+                residual = runner.policy.actor(sensor, belief, obs[:, :93], base)
+            else:
+                _, chunk = runner.policy.actor(sensor, belief, history if full_history else obs[:, :93], command, base)
+                residual = chunk[:, 0]
+            return (belief.memory, belief.latent, residual), prefix[2][:, -1], runner.wm_update_id - update
 
         reference, available, _ = recover(replay.size - 1)
         group["available_history"] = float(available.float().mean())
@@ -535,6 +546,8 @@ def compare_contact_replays(model, task, meta, paths):
         for key in ("regions", "feet", "physics_dt", "substeps"):
             if meta["dynamics_config"][key] != source["dynamics_config"][key]:
                 raise ValueError(f"Incompatible contact replay {path} ({key})")
+        if meta["dynamics_config"].get("contact_layout") != source["dynamics_config"].get("contact_layout"):
+            raise ValueError(f"Incompatible contact scope in {path}")
         raw = other["replay"]
         cfg = CompactReplayConfig(**dict(raw["config"], device="cpu"))
         replay = DepthReplay(cfg, schema_id=raw["schema_id"])

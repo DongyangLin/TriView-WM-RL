@@ -70,6 +70,74 @@ class TrajectoryActor(nn.Module):
         return nominal, self.output(features).reshape(len(base), -1, 29)
 
 
+class ResidualActor(nn.Module):
+    """Single-frame adapter. Base policy history and commands stay outside."""
+
+    absolute = True
+    residual_history = False
+    chunk_size = 1
+    nominal = trajectory = None
+
+    def __init__(self, cfg, trajectory):
+        super().__init__()
+        self.config = trajectory
+        widths = (458, *cfg.actor_hidden_dims)
+        self.trunk = nn.Sequential(*(
+            layer for a, b in zip(widths, widths[1:])
+            for layer in (nn.Linear(a, b), nn.LayerNorm(b), nn.SiLU())
+        ))
+        self.output = nn.Linear(widths[-1], 29)
+        nn.init.zeros_(self.output.weight)
+        nn.init.zeros_(self.output.bias)
+
+    @staticmethod
+    def inputs(sensor, belief, frame, base):
+        return torch.cat((frame / sensor.scale[:93], base / 3., *belief), -1)
+
+    def predict(self, inputs):
+        return self.output(self.trunk(inputs))
+
+    def forward(self, sensor, belief, frame, base):
+        return self.predict(self.inputs(sensor, belief, frame, base))
+
+
+class HistoryActor(nn.Module):
+    """Absolute residual on the same ten frames consumed by frozen SONIC."""
+
+    absolute = True
+    residual_history = False
+    chunk_size = 1
+    nominal = trajectory = None
+
+    def __init__(self, cfg, trajectory):
+        super().__init__()
+        self.config = trajectory
+
+        def branch(width, hidden=None):
+            layers = [] if hidden is None else [nn.Linear(width, hidden), nn.SiLU()]
+            return nn.Sequential(*layers, nn.Linear(hidden or width, 256), nn.LayerNorm(256), nn.SiLU())
+
+        self.command = branch(640)
+        self.perception = branch(cfg.memory_dim + cfg.latent_dim + vision.FEATURES, 384)
+        self.base = branch(29)
+        self.history = branch(930, 512)
+        self.trunk = nn.Sequential(
+            nn.Linear(1024, 2048), nn.SiLU(), nn.Linear(2048, 1024), nn.SiLU(), nn.Linear(1024, 1024), nn.SiLU()
+        )
+        self.output = nn.Linear(1024, 29)
+        nn.init.zeros_(self.output.weight)
+        nn.init.zeros_(self.output.bias)
+
+    def forward(self, sensor, belief, history, reference, base):
+        features = (
+            self.command(reference.flatten(1)),
+            self.perception(torch.cat(belief, -1)),
+            self.base(base / 3.0),
+            self.history((history / sensor.scale[:93]).flatten(1)),
+        )
+        return base[:, None], self.output(self.trunk(torch.cat(features, -1)))[:, None]
+
+
 class TrajectoryPolicy(nn.Module):
     residual_scale = 1.0
 
@@ -77,7 +145,18 @@ class TrajectoryPolicy(nn.Module):
                  legacy_absolute=False):
         super().__init__()
         self.base = base.requires_grad_(False).eval()
-        self.actor = TrajectoryActor(cfg, trajectory, residual_head, legacy_absolute=legacy_absolute)
+        self.full_history = getattr(cfg, "actor_layout", None) == "four_branch_history10"
+        self.command_free = getattr(cfg, "actor_layout", None) == "single_frame_no_command_458"
+        if self.command_free:
+            if residual_head != "absolute" or trajectory.steps != 1 or legacy_absolute:
+                raise ValueError("The command-free Actor requires a single absolute residual")
+            self.actor = ResidualActor(cfg, trajectory)
+        elif self.full_history:
+            if residual_head != "absolute" or trajectory.steps != 1 or legacy_absolute:
+                raise ValueError("HistoryActor requires a single absolute residual")
+            self.actor = HistoryActor(cfg, trajectory)
+        else:
+            self.actor = TrajectoryActor(cfg, trajectory, residual_head, legacy_absolute=legacy_absolute)
         self.rollout_regularization = self.actor.absolute and not legacy_absolute
         if consistency_target is None:
             consistency_target = "action" if self.actor.absolute else "residual"
@@ -101,7 +180,11 @@ class TrajectoryPolicy(nn.Module):
     def forward(self, history, reference, sensor, belief, anchor, velocity, score=None):
         base = self.base(history, reference)
         previous = (anchor, velocity) if self.actor.residual_history else ()
-        nominal, raw = self.actor(sensor, belief, history[:, -1], reference, base, *previous)
+        proprio = history if self.full_history else history[:, -1]
+        if self.command_free:
+            nominal, raw = base[:, None], self.actor(sensor, belief, proprio, base)[:, None]
+        else:
+            nominal, raw = self.actor(sensor, belief, proprio, reference, base, *previous)
         clipped = base.new_zeros(len(base))
         fallback = clipped.bool()
         if self.actor.absolute:

@@ -54,6 +54,7 @@ class CompactPrediction(NamedTuple):
     substep_contact: torch.Tensor | None = None
     substep_wrench: torch.Tensor | None = None
     wrench_by_source: torch.Tensor | None = None
+    support_norm: torch.Tensor | None = None
 
 
 class CompactEventPrediction(NamedTuple):

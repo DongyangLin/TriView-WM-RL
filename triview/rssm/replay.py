@@ -208,11 +208,16 @@ class DepthReplay(V1Replay):
     def field_spec(config):
         spec = V1Replay.field_spec(config)
         del spec["next_depth"]
+        if config.impulse_groups:
+            spec["last_group_impulse"] = ((config.impulse_groups,), torch.float32)
+            spec["last_support_norm"] = ((2,), torch.float32)
         return dict(spec, sensor=((93,), torch.float32), frame_id=((), torch.long),
                     camera_step=((), torch.long), delay=((), torch.float32))
 
     def __init__(self, config, *, schema_id):
         super().__init__(config, schema_id=schema_id)
+        if config.impulse_groups:
+            self.training_fields += ("last_group_impulse",)
         self.allocated_bytes += config.num_envs * ((config.steps + 32) * 18 * 32 * 4 + 8)
         if self.allocated_bytes > config.max_bytes:
             raise ValueError("Replay including visual prefix exceeds budget")

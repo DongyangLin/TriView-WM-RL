@@ -4,7 +4,7 @@ import torch
 import torch.distributed as dist
 
 from .distributed import active
-from .v1_loss import response_errors, response_loss, sensor_response_prediction
+from .v1_loss import response_errors, response_loss, response_prediction, sensor_response_prediction
 
 GROUPS = ("linear", "angular", "joint")
 WIDTHS = (3, 3, 29)
@@ -12,6 +12,49 @@ WIDTHS = (3, 3, 29)
 
 def directions(n, generator, device):
     return torch.randint(2, (n, 29), device=device, generator=generator).float() * 2 - 1
+
+
+@torch.no_grad()
+def identify_mobility(data):
+    """Fit 35 velocity changes to 29 action differences on accepted random probes.
+
+    One input dimension's worth of isotropic observations shrinks the cross
+    terms towards zero while preserving the observed joint diagonal. Only
+    sufficient statistics are shared across ranks, never simulated states.
+    """
+    ok = data["valid"][:, None]
+    x = torch.where(ok, data["plus"] - data["minus"], 0.).double()
+    y = torch.where(ok, data["target"], 0.).double()
+    stats = x.T @ torch.cat((x, y), -1)
+    count = ok.sum()
+    if active():
+        dist.all_reduce(stats)
+        dist.all_reduce(count)
+    if not count or not torch.isfinite(stats).all():
+        raise RuntimeError("Invalid v1.16 identification pairs")
+    gram, cross = stats.cpu().split((29, 35), -1)
+    diag = gram.diagonal().clamp_min(1.e-12)
+    gain = cross[:, 6:].diagonal() / diag
+    ridge = diag.mean() * 29 / count.cpu().clamp_min(1)
+    gram.diagonal().add_(ridge)
+    cross[:, 6:].diagonal().add_(ridge * gain)
+    return torch.linalg.solve(gram, cross).to(data["target"])
+
+
+@torch.no_grad()
+def identify_relaxation(data, mobility):
+    """Joint velocity persistence, estimated from the real centres of the same probes."""
+    ok = data["valid"][:, None]
+    dq = torch.where(ok, data["state"][:, -29:], 0.)
+    action = .5 * (data["plus"] + data["minus"])
+    drive = (action - data["previous_action"]) @ mobility[:, 6:]
+    error = torch.where(ok, drive - (data["next_dq"] - dq), 0.)
+    stats = torch.stack(((dq * error).sum(), dq.square().sum()))
+    if active():
+        dist.all_reduce(stats)
+    if not torch.isfinite(stats).all() or stats[1] <= 1.e-12:
+        raise RuntimeError("Invalid joint decay fit")
+    return (stats[0] / stats[1].clamp_min(1.e-12)).clamp(0., 1.)
 
 
 def calibrate(response, repeat, valid, floor=1.0e-5):
@@ -91,22 +134,35 @@ class PairReplay:
             raise ValueError("Incompatible response replay capacity")
 
 
-def response_parameters(model, dual):
+def response_parameters(model, dual, grouped=False):
     yield tuple(model.dynamics.trunk.parameters()) + tuple(model.dynamics.increment.parameters())
     if dual:
         s = model.sensor
         yield tuple(p for m in (s.visual, s.posterior_head, s.prior_head, s.transition, s.proprio_head)
                     for p in m.parameters())
+    if grouped:
+        yield tuple(model.dynamics.impulses.parameters())
 
 
 def local_response(model, task, pairs, scales):
-    """Both local numerators and their gradients, without collectives or writes to .grad."""
+    """Local numerators and their gradients, without collectives or writes to .grad."""
     dual = "sensor_h" in pairs
-    losses = [response_loss(model, task, pairs, scales)]
+    grouped = bool(getattr(getattr(model, "config", None), "contact_layout", None))
+    if grouped:
+        from .group_loss import impulse_response
+        details = []
+        velocity, target, keep = response_prediction(model, task, pairs, details)
+        losses = [response_errors(velocity[:, None], target, keep, pairs, scales)]
+    else:
+        losses = [response_loss(model, task, pairs, scales)]
     if dual:
         losses.append(response_errors(*sensor_response_prediction(model.sensor, pairs), pairs, scales))
+    if grouped:
+        if not dual:
+            raise ValueError("Grouped response requires the paired sensor inputs")
+        losses.append(impulse_response(details[0], pairs, keep))
     rows = []
-    for params, (loss, count, metrics) in zip(response_parameters(model, dual), losses, strict=True):
+    for params, (loss, count, metrics) in zip(response_parameters(model, dual, grouped), losses, strict=True):
         rows.append((torch.stack((loss.detach(), count)), metrics, torch.autograd.grad(loss, params)))
     return rows
 
@@ -128,8 +184,9 @@ def merge_gradients(model, task, pairs, scales, weight, audit=False, *, graph=No
         dist.all_reduce(totals)
         world = dist.get_world_size()
     result = {}
-    params = response_parameters(model, len(rows) == 2)
-    for prefix, group, stats, (_, metrics, grads) in zip(("response/", "sensor_response/"), params, totals, rows):
+    params = response_parameters(model, len(rows) >= 2, len(rows) == 3)
+    prefixes = ("response/", "sensor_response/", "impulse_response/")[:len(rows)]
+    for prefix, group, stats, (_, metrics, grads) in zip(prefixes, params, totals, rows, strict=True):
         result.update(_merge(group, grads, stats, dict(metrics), weight, world, audit, prefix))
     return result
 

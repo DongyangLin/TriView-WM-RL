@@ -36,6 +36,14 @@ class V1Config:
     stumble_coef: float | None = None  # None preserves pre-v1.11 contact semantics
     action_value: bool = False
     contact_pairs: tuple[bool, ...] = (True, True, True, False)
+    actor_layout: str | None = None
+    contact_layout: str | None = None
+    contact_spec: dict | None = None
+    actor_hidden_dims: tuple[int, ...] = ()
+    isolate_contact: bool = False
+    online_rollout_steps: int = 0
+    value_layout: str | None = None
+    response_prior: bool = False
     event_touchdown = True
     switch_guard = False
 
@@ -65,6 +73,23 @@ class ActionValueHead(RewardHead):
         return super().forward(before, action, after, reference).squeeze(-1)
 
 
+class SafetyHead(nn.Module):
+    """Interaction and stability return from one closed-loop endpoint."""
+
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(509, 256), nn.SiLU(), nn.Linear(256, 128), nn.SiLU(), nn.Linear(128, 1)
+        )
+
+    def forward(self, before, action, after):
+        return self.net(torch.cat((*before, action / 3., *after), -1)).squeeze(-1)
+
+
+def depth_decoder(cfg):
+    return nn.Sequential(_head(cfg.memory_dim, 192, 576 if cfg.student_depth else 144), nn.Sigmoid())
+
+
 class VisualBelief(NamedTuple):
     memory: torch.Tensor
     latent: torch.Tensor
@@ -79,7 +104,7 @@ class SensorModel(BeliefFilter):
             "units", torch.tensor([2.0] * 3 + [3.0] * 3 + [1.0] * 29 + [8.0] * 29 + [1.0] * 3)
         )
         if cfg.action_value:
-            self.value = ActionValueHead(cfg)
+            self.value = SafetyHead() if cfg.online_rollout_steps else ActionValueHead(cfg)
         else:
             self.reward = RewardHead(cfg)
         self.visual = vision.encoder() if cfg.student_depth else None
@@ -157,19 +182,33 @@ class ExplicitDynamics(nn.Module):
             layer for width in (71 + 2 * 29 + 33 + 256 + CONTACT_DIM, 1024, 1024)
             for layer in (nn.Linear(width, 1024), nn.LayerNorm(1024), nn.SiLU())
         ))
-        from .contact_decoder import ContactDecoder
-        self.impulses = ContactDecoder(cfg) if cfg.action_value else None
+        from .contact_decoder import ContactDecoder, GroupDecoder
+        decoder = GroupDecoder if cfg.contact_layout else ContactDecoder
+        self.impulses = decoder(cfg) if cfg.action_value else None
         self.increment = nn.Linear(1024, 35)
+        prior = getattr(cfg, "response_prior", False)
+        self.register_buffer("mobility", torch.zeros(29, 35) if prior else None)
+        self.register_buffer("joint_decay", torch.zeros(()) if prior else None)
         self.contact_projection = nn.Linear(1024, cfg.memory_dim)
         self.contact = BodyContact(cfg)
         self.ankle = _head(1024, 64, cfg.ankle_dim)
 
-    def decode(self, x):
-        return self.contact(self.contact_projection(x)), 100. * self.ankle(x)
+    def velocity(self, hidden, features):
+        delta = self.increment(hidden)
+        if self.mobility is None:
+            return delta
+        # [71 state, 29 previous, 29 change, ...]. Undo encoder scales.
+        delta = delta + (features[..., 100:129] * 3.) @ self.mobility
+        joints = delta[..., 6:] - self.joint_decay * (features[..., 42:71] * 8.)
+        return torch.cat((delta[..., :6], joints), -1)
+
+    def decode(self, x, *, isolate_contact=False):
+        source = x.detach() if isolate_contact else x
+        return self.contact(self.contact_projection(source)), 100. * self.ankle(x)
 
     def forward(self, features):
         x = self.trunk(features)
-        outputs = self.increment(x), *self.decode(x)
+        outputs = self.velocity(x, features), *self.decode(x)
         return (*outputs, x) if self.impulses is not None else outputs
 
 
@@ -184,11 +223,16 @@ class KinematicRSSM(nn.Module):
         h = cfg.memory_dim
         self.privileged_head = _head(h + 71 + 33 + CONTACT_DIM + 29, 2 * h, 2 * cfg.latent_dim)
         self.register_buffer("state_scale", torch.tensor([1.0] * 7 + [3.0] * 6 + [1.0] * 29 + [8.0] * 29))
-        self.depth = nn.Sequential(_head(h, 192, 576 if cfg.student_depth else 144), nn.Sigmoid())
+        self.depth = depth_decoder(cfg)
         self.contact = BodyContact(cfg)
         self.ankle = _head(h, 64, cfg.ankle_dim)
         self.dynamics = ExplicitDynamics(cfg) if cfg.substeps else None
         self.register_buffer("feet", torch.tensor(cfg.feet))
+        if cfg.contact_layout:
+            active = cfg.contact_spec["regions"]
+            if not set(cfg.feet).issubset(active):
+                raise ValueError("The foot slip reward needs both feet in active_contact_regions")
+            self.register_buffer("support_rows", torch.tensor([active.index(i) for i in cfg.feet]), persistent=False)
         # Sensor rows with no collision geometry resolve to a constant zero.
         self.register_buffer("undesired", torch.tensor(cfg.undesired, dtype=torch.long))
 
@@ -200,11 +244,13 @@ class KinematicRSSM(nn.Module):
         if observation is None:
             observation = task.terrain_contact_observation(state, xi)
         _, height, valid, frame = observation
-        features = torch.cat((invariant_features(state) / self.state_scale, previous_action / 3., action / 3.,
+        control = action if self.dynamics.mobility is None else action - previous_action
+        features = torch.cat((invariant_features(state) / self.state_scale, previous_action / 3., control / 3.,
                               task.physics.normalize(xi), height.flatten(1), contact_features(frame)), -1)
         valid = valid & frame.valid & torch.isfinite(features).all(-1)
-        hidden = self.dynamics.trunk(select_lanes(valid, features, 0.))
-        delta = self.dynamics.increment(hidden)
+        features = select_lanes(valid, features, 0.)
+        hidden = self.dynamics.trunk(features)
+        delta = self.dynamics.velocity(hidden, features)
         valid = valid & torch.isfinite(delta).all(-1)
         return hidden, select_lanes(valid, delta, 0.), valid
 
@@ -214,18 +260,35 @@ class KinematicRSSM(nn.Module):
         new = PhysicalState(*(select_lanes(valid, x, old.detach()) for x, old in zip(new, state)))
         return new, valid
 
-    def decode_dynamics(self, task, state, new, xi, hidden, delta, valid):
-        contact, ankle = self.dynamics.decode(hidden)
+    def decode_dynamics(self, task, state, new, xi, hidden, delta, valid, details=None, *, isolate_contact=False):
+        contact, ankle = self.dynamics.decode(hidden, isolate_contact=isolate_contact)
+        if isolate_contact:
+            # Both recursive endpoints enter geometry, including the rotation in replace_normal.
+            state = PhysicalState(*(x.detach() for x in state))
+            new = PhysicalState(*(x.detach() for x in new))
+            hidden, delta = hidden.detach(), delta.detach()
         valid = valid & torch.isfinite(contact).flatten(1).all(-1) & torch.isfinite(ankle).all(-1)
         if self.dynamics.impulses is not None:
             from .contact_decoder import replace_normal
-            force, ok = self.dynamics.impulses(task, state, new, xi, hidden, delta, self.feet)
+            if self.config.contact_layout:
+                result, ok = self.dynamics.impulses(task, state, new, xi, hidden, delta)
+                force, ids = result.force, result.regions
+                if details is not None:
+                    details.append(result)
+            else:
+                ids = self.feet
+                force, ok = self.dynamics.impulses(task, state, new, xi, hidden, delta, ids)
             valid = valid & ok
-            contact = replace_normal(contact, self.feet, select_lanes(valid, force, 0.), new.rotation)
+            contact = replace_normal(contact, ids, select_lanes(valid, force, 0.), new.rotation)
         return select_lanes(valid, contact, 0.), select_lanes(valid, ankle, 0.), valid
 
-    def response_increment(self, state, previous, action, xi, task, observation):
+    def response_increment(self, state, previous, action, xi, task, observation, details=None):
         hidden, delta, valid = self.predict_increment(state, previous, action, xi, task, observation)
+        if details is not None:
+            # The response row for contacts owns only decoder parameters.
+            new, valid = self.integrate(state, delta.detach(), valid)
+            _, _, valid = self.decode_dynamics(task, state, new, xi, hidden, delta, valid, details, isolate_contact=True)
+            return delta, valid
         # Response targets see only velocity. Preserve every rejection test, including
         # bad ankle/contact outputs and nonfinite last-substep impulse witnesses.
         with torch.no_grad():
@@ -233,10 +296,12 @@ class KinematicRSSM(nn.Module):
             _, _, valid = self.decode_dynamics(task, state, new, xi, hidden, delta, valid)
         return delta, valid
 
-    def dynamics_step(self, state, previous_action, action, xi, task, *, observation=None):
+    def dynamics_step(self, state, previous_action, action, xi, task, *, observation=None, details=None, isolate_contact=False):
         hidden, delta, valid = self.predict_increment(state, previous_action, action, xi, task, observation)
         new, valid = self.integrate(state, delta, valid)
-        contact, ankle, valid = self.decode_dynamics(task, state, new, xi, hidden, delta, valid)
+        contact, ankle, valid = self.decode_dynamics(
+            task, state, new, xi, hidden, delta, valid, details, isolate_contact=isolate_contact
+        )
         new = PhysicalState(*(select_lanes(valid, x, old.detach()) for x, old in zip(new, state)))
         return DynamicsResult(new, delta, contact, ankle, valid)
 

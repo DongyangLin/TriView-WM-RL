@@ -64,7 +64,9 @@ def stumble_audit(model, task, batch, sources=None):
     previous = task.layout.memory(batch.memory[:, 0])["previous_action"]
     report = {}
     for t, action in enumerate(actions.unbind(1)):
-        step = model.dynamics_step(state, previous, action, xi, task)
+        details = [] if getattr(model.config, "contact_layout", None) else None
+        options = {} if details is None else {"details": details}
+        step = model.dynamics_step(state, previous, action, xi, task, **options)
         live = live & mask[:, t] & step.valid
         if t in (0, 7) or (detailed and t in (1, 3)):
             ratio, floor = task.physics_rewards.stumble_thresholds(terrain[:, t])
@@ -80,7 +82,8 @@ def stumble_audit(model, task, batch, sources=None):
             row = report[f"h{t+1}"] = {}
             if detailed:
                 bits = sources[:, t].index_select(1,model.feet)[..., -1] if sources is not None else None
-                row["forces"] = endpoint_metrics(model,task,batch,t,state,step,xi,live,force,weight,truth,raw,bits)
+                support = None if details is None else details[0].support.index_select(1, model.support_rows)
+                row["forces"] = endpoint_metrics(model,task,batch,t,state,step,xi,live,force,weight,truth,raw,bits,support)
 
             def derivative(gate):
                 cost = scale * stumble_score(force, ratio, floor, smooth=True, weight=gate)
@@ -131,15 +134,28 @@ def stumble_audit(model, task, batch, sources=None):
 
 
 @torch.no_grad()
-def endpoint_metrics(model,task,batch,t,start,step,xi,live,force,weight,truth,raw,bits):
+def endpoint_metrics(model,task,batch,t,start,step,xi,live,force,weight,truth,raw,bits,support=None):
     from triview.rssm.contact_decoder import candidates,last_input
     cfg=model.config
     pose=last_input(start,step.state,cfg.physics_dt,cfg.substeps)
-    allowed = (model.dynamics.impulses.allowed if cfg.action_value else
-               xi.new_tensor([[True,True],[True,False]],dtype=torch.bool))
-    c=candidates(task,pose,xi,allowed)
-    close=c.valid & (c.gap<.002)
-    both=(close & (c.group==0)).any(2) & (close & (c.group==1)).any(2)
+    if getattr(cfg, "contact_layout", None):
+        geometry = model.dynamics.impulses.geometry
+        (gap, _, _, _, valid), kind = geometry(task, pose, xi)
+        width = kind.shape[1] * kind.shape[2]
+        close = (valid[:, :width] & (gap[:, :width] < .002)).reshape_as(kind)
+        def feet(x):
+            out = x.new_zeros((len(x), len(cfg.regions)))
+            return out.index_copy(1, geometry.regions, x).index_select(1, model.feet)
+        both = feet((close & (kind == 0)).any(-1) & (close & (kind == 1)).any(-1))
+        seen = valid[:, :width].reshape_as(kind).any(-1)
+        no_candidate = ~feet(seen)
+    else:
+        allowed = (model.dynamics.impulses.allowed if cfg.action_value else
+                   xi.new_tensor([[True,True],[True,False]],dtype=torch.bool))
+        c=candidates(task,pose,xi,allowed)
+        close=c.valid & (c.gap<.002)
+        both=(close & (c.group==0)).any(2) & (close & (c.group==1)).any(2)
+        no_candidate = ~c.valid.any(-1)
     predicted = task.mesh_frame(step.state,xi)
     measured = task.mesh_frame(at(batch.next_state,t),xi)
     pred, actual = predicted.frames, measured.frames
@@ -152,11 +168,17 @@ def endpoint_metrics(model,task,batch,t,start,step,xi,live,force,weight,truth,ra
         zeros = loads.new_zeros(len(loads),1)
         return task.physics_rewards(frame.bodies,task.analytic.foot_indices,loads,
                                     zeros,zeros,context,smooth=False)[:,3]
-    slip_error = slip(predicted,force) - slip(measured,label)
+    if support is None:
+        slip_error = slip(predicted,force) - slip(measured,label)
+    else:
+        actual_slip = batch.reward_components[:, t, batch.reward_names.index("foot_slip")]
+        slip_error = slip(predicted,support) - actual_slip
     groups=dict(all=torch.ones_like(truth),strong=xy>100,multiface=both,
                 flat=(terrain==task.physics_rewards.terrain_names.index("flat"))[:,None],
-                no_candidate=~c.valid.any(-1))
-    if bits is not None:
+                no_candidate=no_candidate)
+    if support is not None and bits is not None:
+        groups.update(external=bits != 0, uncovered=bits == 0)
+    elif bits is not None:
         ground,robot=(bits&1)!=0,(bits&~1)!=0
         groups.update(terrain=ground & ~robot,self_contact=robot & ~ground,
                       mixed=ground & robot,uncovered=~(ground | robot))

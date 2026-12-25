@@ -199,6 +199,11 @@ class TriViewEnv:
         if ids.numel() == 0:
             return
         self.telemetry.clear(ids)
+        if hasattr(self, "landing_history"):
+            self.landing_history[ids] = 0.
+        external = self.scene.sensors["contact_forces"].external
+        if external is not None:
+            external.reset(ids)
         if curriculum and self.training_features:
             from triview.sim.task.curriculum import terrain_levels_motion_horizon
             curriculum_ids = ids if self.sonic_only is None else ids[~self.sonic_only[ids]]

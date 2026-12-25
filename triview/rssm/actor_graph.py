@@ -28,7 +28,7 @@ class ActorGraph:
     def capture_count(self):
         return self.captures + (self.second.captures if self.second else 0)
 
-    def prepare_second(self, device):
+    def prepare_second(self, device, *, full_history=False):
         """Decide once after the main graph and optimizer have reached steady state."""
         if self.checked or not self.captures:
             return
@@ -39,7 +39,10 @@ class ActorGraph:
         # 512 x 32 on RTX 4090: ~3.6 GiB for the pool and ~1.8 GiB outside
         # PyTorch. Allow room for Newton and the next update's temporary data.
         self.admission_free_gib = free / 2**30
-        if self.admission_free_gib >= 7.25:
+        # Resuming the ten-frame actor consumed 7.39 GiB during capture alone.
+        # Preserve the training stream's 2 GiB headroom for Newton and paired updates.
+        required_gib = 9.5 if full_history else 7.25
+        if self.admission_free_gib >= required_gib:
             self.second = ActorGraph(secondary=True)
 
     def release_second(self, *, retry=False):

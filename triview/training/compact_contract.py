@@ -23,7 +23,12 @@ class CompactLayout:
     @property
     def context_dim(self):return sum(prod(s) for _,s in CONTEXT_SHAPES)
     @property
-    def memory_dim(self):return sum(prod(s) for _,s in MEMORY_SHAPES)
+    def landing(self):return self.version == "triview_v16_landing"
+    @property
+    def memory_shapes(self):
+        return MEMORY_SHAPES + (("landing", (2,8)),) if self.landing else MEMORY_SHAPES
+    @property
+    def memory_dim(self):return sum(prod(s) for _,s in self.memory_shapes)
     @staticmethod
     def pack(fields,shapes):return torch.cat([fields[k].flatten(1) for k,_ in shapes],-1)
     @staticmethod
@@ -31,9 +36,9 @@ class CompactLayout:
         if value.shape[-1]!=sum(prod(s) for _,s in shapes):raise ValueError('Compact task layout mismatch')
         return {k:v.reshape(*value.shape[:-1],*s) for (k,s),v in zip(shapes,value.split([prod(s) for _,s in shapes],-1))}
     def context(self,x):return self.unpack(x,CONTEXT_SHAPES)
-    def memory(self,x):return self.unpack(x,MEMORY_SHAPES)
+    def memory(self,x):return self.unpack(x,self.memory_shapes)
     def pack_context(self,x):return self.pack(x,CONTEXT_SHAPES)
-    def pack_memory(self,x):return self.pack(x,MEMORY_SHAPES)
+    def pack_memory(self,x):return self.pack(x,self.memory_shapes)
 
 
 class CompactPhysics(nn.Module):

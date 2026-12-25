@@ -144,6 +144,12 @@ class HybridReward(nn.Module):
                     sigma = params.get("std_v_lo", .2)+(params.get("std_v_hi", .5)-params.get("std_v_lo", .2))*u
                 error = (bodies.linear_velocity[..., self.anchor_index, :2]-velocity).square().sum(-1)
                 value = torch.exp(-coefficient*error/(sigma**2))
+                if "progress_history" in fields:
+                    from .landing import progress_deficit
+                    history = fields["progress_history"]
+                    older = history[..., 202:404].unflatten(-1, (101, 2))[..., -10, :]
+                    value = value - progress_deficit(anchor[..., :2], pa[..., :2], older,
+                        bodies.linear_velocity[..., self.anchor_index, :2] - velocity, history[..., 404] >= 10)
             elif name == "track_sonic_anchor_ori":
                 error = self._angle(anchor_rotation, Ra)
                 value = torch.exp(-coefficient*(error/float(params.get("std", .4))).square())

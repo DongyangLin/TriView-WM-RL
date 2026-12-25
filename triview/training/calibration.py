@@ -78,6 +78,9 @@ def sample_calibration(runner, gamma=0.99, *, samples=None):
     train = replay.group_ids[1]
     envs = train.to(device)[choose(len(train))]
     fields = ("reward", "control", "terminated", "context", "reference_id")
+    safety = samples is not None and (getattr(runner.config, "v15", False) or getattr(runner.config, "v16", False))
+    if safety:
+        fields += ("reward_components",)
     w = {k: v.to(device) for k, v in replay.windows(starts, envs, 33, fields=fields).items()}
     clip = seed_fields(task.layout, w["context"])["motion_completed"][..., 0].bool()
     w["valid"] &= reference_mask(
@@ -85,6 +88,11 @@ def sample_calibration(runner, gamma=0.99, *, samples=None):
         clip_end=(clip & w["episode_end"]) if runner.config.action_value else None,
     )
     w["valid"] &= torch.isfinite(w["context"]).all(-1)
+    if safety:
+        from .reward_groups import safety_return, safety_reward
+        # Replay.windows already masks discontinuities, including premature timeouts.
+        reward = safety_reward(w["reward_components"][:, :32], replay.config.reward_term_names)
+        samples["safety"] = safety_return(reward, w["valid"][:, :32], (w["terminated"] | clip)[:, :32], gamma)
     net, keep, tail, timeout = newton_prefix(w, clip, gamma, runner.config.real_residual_coef)
     rows = (starts + replay.ptr - replay.size) % replay.config.steps
     ids = envs.repeat(2)
@@ -135,7 +143,7 @@ def sample_calibration(runner, gamma=0.99, *, samples=None):
     }
     if samples is not None:
         samples.update(starts=starts, envs=envs)
-    if runner.config.v13:
+    if runner.config.bounded_critic:
         # Compare the unbounded critic to Newton before any optimizer or norm update.
         metrics.update(newton_value_errors(runner.critic(x), labels, keep, tail))
     return (x, torch.where(keep, labels, 0.0), keep), metrics

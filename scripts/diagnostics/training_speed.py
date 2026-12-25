@@ -22,6 +22,7 @@ def summarize(rows, warmup, start=0):
             r.get("checkpoint")
             or r.get("motion_reloaded")
             or "time/audit" in r
+            or "time/contact_audit" in r
             or r.get("actor_graph_capture")
         )
     ]
@@ -79,11 +80,14 @@ def summarize(rows, warmup, start=0):
                 "time/critic_features_and_targets",
                 "time/critic_updates",
                 "time/action_value",
+                "time/actor_probe",
             )
         },
         peak_allocated_gib=max(r["pytorch_peak_allocated_bytes"] for r in rows) / 2**30,
         peak_reserved_gib=max(r["pytorch_peak_reserved_bytes"] for r in rows) / 2**30,
         audit_s=sum(r.get("time/audit", 0.0) for r in rows),
+        contact_audit_s=sum(r.get("time/contact_audit", 0.0) for r in rows),
+        checkpoint_s=sum(r.get("time/checkpoint", 0.0) for r in rows),
         audits={r["iteration"]: r["audit/ok"] for r in rows if "audit/ok" in r},
         actor_updates=sum(r["actor_updated"] for r in rows),
         wm_updates=sum(r["wm_updates_applied"] for r in rows),

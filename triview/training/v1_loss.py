@@ -45,10 +45,13 @@ def state_error(prediction, truth):
             + squared(prediction.joint_velocity, truth.joint_velocity) / 3.14**2) / 70
 
 
-def dynamics_sequence(model, task, batch, mask, *, parallel):
+def dynamics_sequence(model, task, batch, mask, *, parallel, details=None, isolate_contact=False):
     """Advance velocity causally. Auxiliary heads never feed the next WM input."""
     state, xi = at(batch.state, 0), batch.physics[:, 0]
     previous = task.layout.memory(batch.memory[:, 0])["previous_action"]
+    options = {} if details is None else {"details": details}
+    if isolate_contact:
+        options["isolate_contact"] = True
     live = mask[:, 0]
     states, contacts, ankles, increments, valid = [], [], [], [], []
     starts, hidden = [], []
@@ -59,7 +62,7 @@ def dynamics_sequence(model, task, batch, mask, *, parallel):
             starts.append(state)
             hidden.append(trunk)
         else:
-            following, delta, contact, ankle, ok = model.dynamics_step(state, previous, action, xi, task)
+            following, delta, contact, ankle, ok = model.dynamics_step(state, previous, action, xi, task, **options)
             contacts.append(contact)
             ankles.append(ankle)
         live = live & mask[:, t] & ok
@@ -78,7 +81,7 @@ def dynamics_sequence(model, task, batch, mask, *, parallel):
         after = PhysicalState(*(x.flatten(0, 1) for x in predicted))
         contact, ankle, ok = model.decode_dynamics(
             task, before, after, xi[:, None].expand(*shape, -1).flatten(0, 1),
-            torch.stack(hidden, 1).flatten(0, 1), increments.flatten(0, 1), valid.flatten(),
+            torch.stack(hidden, 1).flatten(0, 1), increments.flatten(0, 1), valid.flatten(), **options,
         )
         # A failure in a deferred head invalidates that transition AND every successor.
         valid = ok.view(shape).cumprod(1).bool()
@@ -89,8 +92,10 @@ def dynamics_sequence(model, task, batch, mask, *, parallel):
 
 
 def dynamics_loss(model, task, batch, mask, *, audit=False):
+    details = [] if getattr(model.config, "contact_layout", None) else None
     predicted, increments, contacts, ankles, valid = dynamics_sequence(
-        model, task, batch, mask, parallel=model.config.action_value
+        model, task, batch, mask, parallel=model.config.action_value, details=details,
+        isolate_contact=getattr(model.config, "isolate_contact", False),
     )
     count = valid.sum()
 
@@ -124,7 +129,7 @@ def dynamics_loss(model, task, batch, mask, *, audit=False):
     ratio, minimum = task.physics_rewards.stumble_thresholds(seed_fields(task.layout, batch.context)["terrain"])
     normal = contacts.index_select(2, model.feet)[..., 7:10]
     measured = batch.body_contact.detach().index_select(2, model.feet)[..., 7:10]
-    hinge = mean(stumble_supervision(normal, measured, ratio, minimum))
+    hinge = mean(stumble_supervision(normal, measured, ratio, minimum, boundary_only=details is not None))
     positive = measured[..., :2].norm(dim=-1) > (ratio * measured[..., 2].abs()).clamp_min(minimum)
     diagnostics.update({
         "dynamics/stumble_loss": hinge.detach(),
@@ -132,10 +137,17 @@ def dynamics_loss(model, task, batch, mask, *, audit=False):
         "dynamics/stumble_negative": (~positive & valid[..., None]).sum(),
     })
     weighted = model.config.stumble_coef * hinge
+    impulse_loss = 0.
+    if details is not None:
+        from .group_loss import supervised_impulse
+        impulse_loss, group_metrics = supervised_impulse(details[0], batch.last_group_impulse, valid)
+        diagnostics.update(group_metrics)
     if audit:
         from .segmented import gradient_ratio
+        if details is not None:
+            diagnostics["dynamics/impulse_grad_ratio"] = gradient_ratio(impulse_loss, main, model.dynamics.parameters())
         diagnostics["dynamics/stumble_grad_ratio"] = gradient_ratio(weighted, main, model.dynamics.parameters())
-    return main + weighted, diagnostics
+    return main + weighted + impulse_loss, diagnostics
 
 
 def decoder_losses(model, task, batch, hidden, truth):
@@ -312,7 +324,7 @@ def recursive_loss(model, task, batch, mask, first_h, truth, prior_states, prior
                 total = torch.where(valid, error[:, 1:], 0.).sum()
                 result[f"{name}/recursive_{key}_mae"] = total / (valid & use[:, 1:]).sum().clamp_min(1)
             mae = error.sum(0) / use.sum(0).clamp_min(1)
-            for k in (2, 5, 8, 16, 32):
+            for k in (1, 2, 3, 4, 5, 8, 16, 32):
                 if k <= len(states):
                     result[f"recursive/{key}_mae_{k}"] = mae[k - 1]
                     if key == "depth" and batch.depth_valid is not None:
@@ -493,7 +505,7 @@ def nominal_loss(actor, sensor, batch, layout):
     return error.square().mean(-1).sum() / count.clamp_min(1), count, metrics
 
 
-def response_prediction(model, task, pairs):
+def response_prediction(model, task, pairs, details=None):
     """One geometry query per start. Only the two WM predictions are differentiable."""
     from torch.utils._pytree import tree_map
     from .state import unflatten_state
@@ -517,7 +529,8 @@ def response_prediction(model, task, pairs):
     start, previous, xi, observation = both
     actions = torch.cat((plus, minus))
     if hasattr(model, "response_increment"):
-        increment, accepted = model.response_increment(start, previous, actions, xi, task, observation)
+        options = {} if details is None else {"details": details}
+        increment, accepted = model.response_increment(start, previous, actions, xi, task, observation, **options)
     else:
         step = model.dynamics_step(start, previous, actions, xi, task, observation=observation)
         increment, accepted = step.increment, step.valid

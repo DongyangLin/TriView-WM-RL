@@ -6,6 +6,9 @@ import torch
 from torch.nn import functional as F
 
 from triview.rssm.model import Belief
+from triview.rssm.safety import closed_loop, replay_history
+from triview.rssm.vision import start_vision
+from .policy import SonicPreview
 from triview.rssm.reconstruction import horizontal_speed
 from .compact_trainer import CompactStart, valid_prefix_returns
 from .distributed import average_gradients, sample_weighted_loss
@@ -104,10 +107,7 @@ def pair_labels(runner, sample, prefix, belief, eligible):
     )
     b = type(belief)(*(x[ids] for x in belief))
     local = tuple(x[ids] for x in prefix)
-    # Reproduce SONIC's first-frame padding, without reading across a reset.
-    back = torch.arange(9, -1, -1, device=ids.device)
-    index = local[0].shape[1] - 1 - torch.minimum(back, local[2][:, -1, None])
-    history = local[0].gather(1, index[..., None].expand(-1, -1, 93))
+    history = replay_history(local)
     perturb = 0.01 * directions(len(ids), runner.value_rng, ids.device)
     graph = runner.value_training.graph if len(ids) == 32 else None
     inputs = (*state, take("memory"), history, xi, take("residual_velocity"), *b, *local, refs)
@@ -145,7 +145,15 @@ def paired_rollout(runner, belief_type, *inputs):
     return actor_rollout(
         runner.model, runner.task, runner.policy, runner.bootstrap_critic, runner._provider(physics=xi),
         start, refs, cfg, torch.zeros_like(delta), 0., intervention=delta, start_belief=belief, paired=True,
+        safety=(getattr(runner.config, "v15", False) or getattr(runner.config, "v16", False)),
     )
+
+
+@torch.no_grad()
+def safety_endpoint(runner, obs, prefix, command, action):
+    model, policy = runner.model, runner.policy
+    preview = SonicPreview(policy.base, replay_history(prefix), command, model.config.frame_skip)
+    return closed_loop(model.sensor, policy.actor, model.depth, obs, start_vision(prefix), preview, action).endpoint()
 
 
 class ValueTraining:
@@ -162,7 +170,11 @@ class ValueTraining:
             vars(getattr(self, key)).update(state[key])
 
     def update(self, runner, real, samples, paired):
-        _, target, valid = real
+        safety = getattr(runner.model.config, "online_rollout_steps", 0) == 4
+        if safety:
+            target, valid = samples["safety"]
+        else:
+            _, target, valid = real
         replay, sensor = runner.replay, runner.model.sensor
         costs = Costs.from_metadata(runner.metadata)
         start, env = samples["starts"], samples["envs"]
@@ -196,13 +208,19 @@ class ValueTraining:
             base = action - data["control"]
             mem = runner.layout.memory(data["memory"])
             history = (mem["previous_action"], mem["previous_residual"], slow)
-            analytic = costs.analytic(action, base, *history)
-            label = target - analytic
+            if safety:
+                valid = valid & (prefix[2][:, -1] >= data["episode_step"].clamp_max(9))
+                label = target
+            else:
+                label = target - costs.analytic(action, base, *history)
             valid = valid & torch.isfinite(label)
             scale = self.absolute.update(label, valid)
             if scale is None:
                 return {}
-            following = successor(sensor, b, action)
+            if safety:
+                following = safety_endpoint(runner, obs, prefix, data["task_command"], action)
+            else:
+                following = successor(sensor, b, action)
             pairs = None
             if paired:
                 eligible = valid & (prefix[2][:, -1] >= data["episode_step"].clamp_max(9))
@@ -213,7 +231,7 @@ class ValueTraining:
 
         opt = runner.optimizers["action_value"]
         opt.zero_grad(set_to_none=True)
-        u = sensor.value(b, action, following, data["task_command"])
+        u = sensor.value(b, action, following) if safety else sensor.value(b, action, following, data["task_command"])
         error = u - label
         loss = regression(error, valid, scale)
         metrics = dict(
@@ -236,18 +254,26 @@ class ValueTraining:
             metrics[key + "/count"] = mask.sum()
             metrics[key + "/gate_error"] = mean((slow != samples["slow"]).float(), mask)
             metrics[key + "/q_bias"] = mean(error, mask)
-            metrics[key + "/net_return"] = mean(target, mask)
+            metrics[key + ("/safe_return" if safety else "/net_return")] = mean(target, mask)
         if paired:
             if pairs is not None:
                 ids, cmd, original, a, delta, diff, ok = pairs
                 local = Belief(*(x[ids] for x in b))
-                hist = (original, *(x[ids] for x in history))
-                with torch.no_grad():
-                    successors = [successor(sensor, local, x) for x in (a + delta, a - delta)]
-                plus, minus = (
-                    sensor.value(local, x, y, cmd) + costs.analytic(x, *hist)
-                    for x, y in zip((a + delta, a - delta), successors)
-                )
+                if safety:
+                    views = type(obs)(*(x[ids] for x in obs))
+                    local_prefix = tuple(x[ids] for x in prefix)
+                    plus, minus = (
+                        sensor.value(local, x, safety_endpoint(runner, views, local_prefix, cmd, x))
+                        for x in (a + delta, a - delta)
+                    )
+                else:
+                    hist = (original, *(x[ids] for x in history))
+                    with torch.no_grad():
+                        successors = [successor(sensor, local, x) for x in (a + delta, a - delta)]
+                    plus, minus = (
+                        sensor.value(local, x, y, cmd) + costs.analytic(x, *hist)
+                        for x, y in zip((a + delta, a - delta), successors)
+                    )
                 estimate = plus - minus
             else:
                 diff, ok, estimate = target[:0], valid[:0], u[:0]

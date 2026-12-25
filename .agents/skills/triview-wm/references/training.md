@@ -22,6 +22,19 @@ mkdir -p logs "$target" &&
   readlink -e "$link"
 ```
 
+## 正式 TensorBoard
+
+默认用 `tensorboard --logdir logs/formal` 展示主实验，每个运行只加载 `rank_0`。新建双卡主实验时，在上面的原始日志链接就绪后执行以下命令。单卡若直接在运行根目录写事件，将下面的链接目标改为 `../../$run_name`。续训复用已核对的同目标链接。
+
+```bash
+mkdir -p logs/formal &&
+mkdir "logs/formal/$run_name" &&
+ln -sT "../../$run_name/rank_0" "logs/formal/$run_name/rank_0"
+```
+
+- 正式目录中的运行名应为真实目录。遇到旧的整组软链接，先核对再迁移看板入口，避免经由链接写入原始日志。保留原始运行目录、所有 rank 的事件和检查点。独立对照、诊断、短测默认不加入。
+- 启动后核对 `tb_triview` 的 6006 端口，在 `/data/plugin/scalars/tags` 确认每个主实验只有 `<运行名>/rank_0` 且有标量。需要清除历史曲线缓存时只重启看板，保持训练会话运行。
+
 ## 验收与记录
 
 - 检查 tmux、训练进程与物理 GPU 对应关系。核对每个 rank 的实际配置、起始轮次和首轮输出。通过链接确认 TensorBoard 事件及已生成的检查点可读，无需等到首次存档。向用户提供仓库相对路径。

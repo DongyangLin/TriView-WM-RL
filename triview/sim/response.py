@@ -65,6 +65,10 @@ class ResponseCollector:
             repeat_rms=None,
         )
 
+        if self.version == 16:
+            self.contract.update(identify_batches=8, directions="random")
+        if runner.config.external_contact:
+            self.contract["group_hash"] = runner.metadata["group_hash"]
         if runner.config.dual_response:
             self.contract["sensor"] = "posterior_prior_mean_v1"
 
@@ -130,6 +134,8 @@ class ResponseCollector:
         # A first-step solver warm-up may differ even if copies agree.
         twin_ids = ids.repeat(2)
         zero, events, targets = self.branch.step(twin_ids, center.repeat(2, 1))
+        if self.version >= 14:
+            self.twin_impulses = self.branch.groups.value.clone()
         a, b = split_states(zero)
         repeat, ok = increments(start, a, b)
         valid &= ok
@@ -144,6 +150,11 @@ class ResponseCollector:
             switch = (hits[: len(ids)] != hits[len(ids) :]).flatten(1).any(-1)
             candidates[eps] = diff, finite, switch
             if eps == self.epsilon:
+                if self.version >= 14:
+                    regions = runner.model.dynamics.impulses.geometry.regions
+                    force = self.branch.wrench.index_select(1, regions)[:, :, 3, 6:8]
+                    pairs["impulses"] = torch.stack(self.branch.groups.value.chunk(2), 1)
+                    pairs["normal_xy"] = torch.stack(force.chunk(2), 1)
                 pairs.update(
                     plus=plus,
                     minus=minus,
@@ -208,7 +219,27 @@ class ResponseCollector:
             print(f"[v1.{self.version}-response]", self.contract, flush=True)
         reliable = (error < 0.1 * self.scales).all(-1)
         pairs["valid"] = accepted & reliable & candidates[self.epsilon][1]
+        if self.version >= 14:
+            recorder = self.env.wrench_recorder.groups
+            recorder.check()
+            self.branch.groups.check()
+            u, v = self.twin_impulses.chunk(2)
+            live_error = (u - recorder.value[ids]).abs().amax(-1)
+            repeated = (u - v).abs().amax(-1)
+            self.metrics.update(impulse_repeat_max=float(repeated.max()), impulse_live_max=float(live_error.max()))
+            # No extra rejection for noisy but valid solver copies. Use the calibrated centre filter.
+            pairs["impulse_valid"] = torch.isfinite(repeated) & torch.isfinite(live_error)
+        if self.version == 16:
+            pairs["next_dq"] = truth.joint_velocity
         self.replay.add(pairs)
+        if self.version == 16 and self.replay.steps <= self.contract["interval"] * self.contract["identify_batches"]:
+            from triview.training.response import identify_mobility, identify_relaxation
+            fit = identify_mobility(self.replay.data)
+            decay = identify_relaxation(self.replay.data, fit)
+            dynamics = runner.model.dynamics
+            dynamics.mobility.copy_(fit)
+            dynamics.joint_decay.copy_(decay)
+            self.metrics.update(mobility_norm=float(fit.norm()), joint_decay=float(decay))
         for i, key in enumerate(GROUPS):
             self.metrics[key + "_scale"] = float(self.scales[i])
             self.metrics[key + "_repeat_rms"] = float(self.noise[i])

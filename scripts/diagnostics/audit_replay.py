@@ -94,6 +94,9 @@ def motor_constants(cfg, joint_names):
 def build(saved, args):
     import mujoco
     meta, state = saved['metadata'], saved['modules']['task']
+    if meta.get("runner_version") in (14, 15, 16):
+        from triview.rssm.contact_decoder import validate_layout
+        validate_layout(meta)
     cfg, source = original_sonic_robot_cfg(args.sonic_root, args.cache)
     if hashlib.sha256(args.sonic_base.read_bytes()).hexdigest() != meta['sonic_sha256']:
         raise ValueError("SONIC checkpoint mismatch")
@@ -190,7 +193,7 @@ def load_replay(saved, task, args):
     if saved["metadata"].get("lineage") == "triview_v1":
         from triview.rssm.replay import V1Replay
 
-        if saved["metadata"]["runner_version"] in (10, 11, 12, 13):
+        if saved["metadata"]["runner_version"] in (10, 11, 12, 13, 14, 15, 16):
             from triview.rssm.replay import DepthReplay
             cfg = CompactReplayConfig(**(saved["replay"]["config"] | dict(device="cpu")))
             replay = DepthReplay(cfg, schema_id=saved["replay"]["schema_id"])
@@ -248,7 +251,8 @@ def recorded_reward_errors(task, source, saved, compare_grid):
         forces = (yaw_mat(state.rotation)[:, None] @ measured[:, 10:16].reshape(-1, 2, 3, 1)).squeeze(-1)
         split = 16+task.undesired_contact_count
         physical = task.physics_rewards(bodies, task.analytic.foot_indices, forces, measured[:, 16:split],
-                                        measured[:, split:split+4], context['terrain'], smooth=False)
+                                        measured[:, split:split+4], context['terrain'], smooth=False,
+                                        support_norm=source['last_support_norm'][ids] if 'last_support_norm' in source else None)
         timers = measured[:, 2:10].reshape(-1, 2, 4)
         for mode, results in reconstructions.items():
             query = terrain if mode == 'mesh' else legacy

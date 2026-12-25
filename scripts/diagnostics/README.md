@@ -4,6 +4,7 @@
 
 | 问题 | 入口 |
 | --- | --- |
+| v1.15 四步安全预测 | `python -m scripts.diagnostics.safety_v15 <检查点> --cycles 500` 对照单机器人 eager 与图执行并测时。周期配对审计在 `audit/paired/action_value/` 下逐步比较真实动作序列与闭环预测，并统计安全收益方向。 |
 | v1.12 动作价值和力 | [value_direction.py](value_direction.py) 做 Newton 配对方向试验。[audit_v1.py](audit_v1.py) 支持 `--contact-replay` 固定回放对照，见[测评](../../docs/evaluation.md)。 |
 | v1.11 响应与闭环梯度 | [response_v10.py](response_v10.py) 对比显式动力学、传感器后验和先验的速度差及 JVP。[gradient_v11.py](gradient_v11.py) 核对首段自动微分、WM 和 Newton 中心差分，以及沿梯度首步干预后的长期实际收益 |
 | v1.11 绊脚与价值 | [stumble_v11.py](stumble_v11.py) 复算单步和 8 步逐脚事件并比较固定权重代理导数。[eval_v1.py](eval_v1.py) 对照无探索的 Newton 净回报与价值偏差 |
@@ -15,6 +16,7 @@
 | CUDA Graph 是否复用过期输入 | [audit_graph.py](audit_graph.py) 多次更换回放批次，对比 WM 与 Actor 的 eager 和图执行损失、梯度 |
 | V1 在相同起点的闭环表现 | [eval_v1.py](eval_v1.py) 由 [训练入口的 `--v1-eval`](../../docs/training.md#triview-v1) 调用 |
 | V1 导出控制器的时延分位数和超时比例 | [benchmark_v1.py](benchmark_v1.py) 读取批量 1 的 `.pt2`，可选 `--graph` |
+| v1.14 末子步冲量 | [contact_v14.py](contact_v14.py) 在第 0、33、99、499 轮及以后每 500 轮审计自然回放和固定 776 个历史磕碰正例中的纯外部子集。自碰和混合来源从历史分母剔除，计入 `fixed/excluded_mixed_or_internal`。查看 `diagnostics/self_contact_points` 和 `diagnostics/self_contact_mean_force_N` 跟踪独立自碰统计。检查 `audit/last_contact`，历史回放缺失或地形不同会显示 `fixed/available=0`。用 [audit_graph.py](audit_graph.py) 的 `--mode wm` 同时检查三路配对梯度，`--mode actor` 检查动作和十帧历史梯度。 |
 | v1.13 续训显存和分项耗时 | [training_speed.py](training_speed.py) 支持指定连续轮次。例如 `python scripts/diagnostics/training_speed.py logs/triview_v1.13_mem_check --start 6000 --iterations 88`。整卡可用量为各采样点最小值，PyTorch 峰值为进程累计值。 |
 | 双卡训练各阶段耗时如何 | [summarize_run.py](summarize_run.py) 读取已结束运行的两个 rank 目录 |
 | 回放能否重建传感器状态和奖励 | [audit_replay.py](audit_replay.py) 需要匹配的检查点、网格与冻结权重 |

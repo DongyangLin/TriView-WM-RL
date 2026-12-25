@@ -46,7 +46,7 @@ def episode(runner, mode, steps, seed, film=None, *, scale=None, intervention=No
     reset = live.clone()
     ended, truncated = torch.zeros_like(live), torch.zeros_like(live)
     complete = student and scale is None and reward_probe is None
-    continuation = "bounded" if runner.config.v13 else "target"
+    continuation = "bounded" if runner.config.bounded_critic else "target"
     if trace is not None:
         trace["online"], trace[continuation] = critic_at(runner, provider, source)
     elif complete:
@@ -136,6 +136,8 @@ def episode(runner, mode, steps, seed, film=None, *, scale=None, intervention=No
                 )
                 action, residual = decision.action, decision.residual
                 cache = (*belief, history, decision.base_action, anchor)
+        if reward_probe is not None and hasattr(reward_probe, "record") and reward_probe.at <= t <= reward_probe.at + 4:
+            reward_probe.record(runner, t, cache, action, delay, live, source)
         if reward_probe is not None and t == reward_probe.at:
             change = reward_probe.perturb(source, cache, command, action, live)
             action, residual = action + change, residual + change
@@ -154,6 +156,8 @@ def episode(runner, mode, steps, seed, film=None, *, scale=None, intervention=No
         invalid |= live & ~use
         if reward_probe is not None and t >= reward_probe.at:
             reward_probe.observe(runner, use, reward, components, residual, terminated, invalid)
+            if runner.config.single_frame and hasattr(reward_probe, "outcome"):
+                reward_probe.outcome(runner, use, terminated, timeout, source, components)
         if complete:
             cost = runner.config.real_residual_coef * residual.square().sum(-1)
             net_return += ImaginedUpdateConfig.gamma**t * torch.where(use, reward - cost, 0.)
@@ -438,7 +442,7 @@ def training_evaluation(runner):
                 from triview.training.action_value import Costs
                 from scripts.diagnostics.value_direction import audit
                 reference = replay_reference(runner.replay,runner.model.sensor,runner.policy,
-                                             runner.layout,Costs.from_metadata(runner.metadata))
+                                             runner.layout, Costs.from_metadata(runner.metadata), depth=runner.model.depth)
                 report["action_value"] = audit(runner,episode,4242 + runner.rank,reference)
             return report
     finally:
@@ -474,7 +478,7 @@ def evaluate(runner, args):
         runner.modules[key].requires_grad_(False).eval()
     if runner.config.calibrated:
         runner.target_critic.load_state_dict(saved["modules"]["target_critic"])
-    if runner.config.v13 and saved["metadata"]["critic_contract"] != runner.metadata["critic_contract"]:
+    if runner.config.bounded_critic and saved["metadata"]["critic_contract"] != runner.metadata["critic_contract"]:
         raise ValueError("Incompatible critic contract")
     if runner.config.dual_response:
         runner.action_clip.load_state_dict(saved["runner_state"]["action_clip"])
@@ -511,8 +515,8 @@ def evaluate(runner, args):
             from scripts.diagnostics.value_direction import audit
             from types import SimpleNamespace
             if not runner.config.action_value or args.eval_steps != 32:
-                raise ValueError("Value audit requires a v1.12/v1.13 checkpoint and --eval-steps=32")
-            ref = calibrate(saved,SimpleNamespace(sensor=runner.model.sensor,policy=runner.policy))
+                raise ValueError("Value audit requires a v1.12–v1.15 checkpoint and --eval-steps=32")
+            ref = calibrate(saved,SimpleNamespace(sensor=runner.model.sensor, policy=runner.policy, depth=runner.model.depth))
             report["value_direction"] = audit(runner,episode,args.seed,ref)
             (runner.run_dir/"value_direction.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
             return

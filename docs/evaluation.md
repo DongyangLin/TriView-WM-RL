@@ -75,6 +75,31 @@ python -u scripts/evaluate.py --viz none --sonic \
 
 本机结果位于 `logs/evaluation/v9_b2048_seed42_500steps/`。总体、分地形、两两配对统计分别见 `comparison.csv`、`by_terrain.csv`、`paired.csv`。配对差值为 A 减 B，单位为百分点。95% 区间按动作分组重采样 10,000 次，同一动作的所有地形回合一起抽取，种子为 42。
 
+## v1.15 四步安全评分
+
+`scripts/evaluate.py` 默认计算四步评分，执行原动作。增加 `--value-step bounded` 后，以当前检查点普通组有效回放标定梯度 RMS 的 P90。首动作干预 RMS 上限 0.01，完整重算两条闭环分支，严格增益才接受。重置、无效标定或非有限分支回退原动作。v1.15 禁用固定步长和跳过复评分。以下例子使用短测检查点验证接口。
+
+```bash
+ckpt=logs/triview_v1.15_check/rank_0/model_3.pt
+python scripts/export.py "$ckpt" adapter.pt
+python scripts/export.py "$ckpt" adapter_calibrated.pt --value-step
+python -m scripts.diagnostics.safety_v15 "$ckpt" --cycles 500
+```
+
+独立 PyTorch 包只包含适配器、传感器 RSSM、共享 CNN、深度解码器和安全头的权重及推理配置。用 `scripts.export.load_adapter(path, base_id=...)` 加载，SONIC 的标识为基座权重文件的 SHA-256。未传标识或换基座时返回的 P90 为 `None`。新基座用 `triview.evaluation.value_step.calibrate_adapter` 和普通组的 `(snapshot, preview)` 批次重新标定，避免复用其他策略的阈值。
+
+```python
+adapter, p90 = load_adapter(path, base_id=base_id)
+cache = adapter.initial(batch_size)
+# 每个真实周期只调用一次，重置行需同步提供新的深度帧并重置基座。
+snapshot, cache = adapter(*cache, executed, reset, observation, depth, base_action, fresh, delay)
+action, score, prediction, metrics = adapter.select(snapshot, preview, p90)
+```
+
+`observation` 按角速度、关节位置偏差、关节速度和投影重力排列，共 64 维。上一实际执行动作由 `executed` 单独提供。深度为 36×64 米制光轴深度。基座自行管理任务命令和私有缓存。在当前动作生成之后保存基座快照，每次 `preview.fork()` 给出独立分支，`step(frame, k)` 接收含上一动作的 93 维预测帧和步号 1–3，返回 29 维基座动作。修正需要 `differentiable=True` 且实现输入导数。SONIC 使用 FSQ 直通估计，离散前向差分与代理梯度分开审计。无预演能力时直接使用 `snapshot.action`。推演状态全部丢弃，只提交真实缓存。
+
+内置 SONIC 调度器在 CUDA 上默认捕获完整周期，切换标定或输入规格会重新捕图。部署前应预热。外部基座需自行对组合调度器做延迟验收。使用 `--value-direction-audit --eval-steps=32` 检查 Newton 干预方向、先验与真实后验差异、FSQ 跨格比例和各地形上的误差。带参考依赖的 14 项安全标签仅在训练和审计端计算，Tracking 只作独立对照。
+
 ## v1.12 传感器动作价值修正
 
 原生 Actor 保持默认。相同检查点、清单、种子和步数分别写入独立目录。对 `scripts/evaluate.py` 追加 `--value-step bounded` 启用一次价值梯度上升，`--value-step fixed` 用固定 RMS 作对照。两者都可用 `--no-value-check` 单独关掉二次打分的增益门槛。旧的 `--reward-step` 仅供 v1.11。

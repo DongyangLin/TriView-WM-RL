@@ -25,7 +25,8 @@ class ContactRegion(NamedTuple):
     paired_region: int | None  # Only the owner decodes the unordered pair.
 
 
-# Row order defines the contact sites, capsule samples, filter slots and output scatter.
+# Legacy contact sites remain part of the v1.13 motion input and reward contract.
+# The v1.14 group registry only uses the following defaults for the terrain task.
 CONTACT_REGIONS = (
     ContactRegion("left_ankle_roll_link", "right_knee_link", 1),
     ContactRegion("right_ankle_roll_link", "left_knee_link", None),

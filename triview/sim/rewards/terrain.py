@@ -373,6 +373,22 @@ def foot_unsupported_touchdown_binary_penalty(
         _as_ray_caster(env, left_height_scanner_cfg),
         _as_ray_caster(env, right_height_scanner_cfg),
     )
+    if hasattr(env, "landing_history"):
+        from triview.training.landing import landing_step
+        from triview.training.rotations import quat_to_mat
+        data = contact_sensor.data
+        timers = torch.stack([getattr(data, key)[:, contact_ids] for key in (
+            "current_contact_time", "last_contact_time", "current_air_time", "last_air_time")], -1)
+        manager = env.termination_manager
+        allowed = ~_env_on_terrain_types(env, disable_terrain_type_names)
+        loss, following = landing_step(
+            env.landing_history, asset.data.body_link_pos_w[:, body_ids],
+            quat_to_mat(asset.data.body_link_quat_w[:, body_ids]), env.landing_terrain.mesh,
+            data.net_forces_w[:, contact_ids].norm(dim=-1),
+            data.support_forces_w[:, contact_ids].norm(dim=-1), timers, env.step_dt,
+            env.landing_terrain.touchdown, manager.terminated & ~manager.time_outs, allowed)
+        env.landing_history.copy_(following)
+        return loss
     support = _support_fraction(asset, body_ids, scanners, support_eps, sole_z_offset)
     contact = _stance_contact(contact_sensor, contact_ids, force_threshold)
     contact_time = contact_sensor.data.current_contact_time[:, contact_ids]
@@ -605,7 +621,9 @@ def foot_slip_penalty(
     """Stance foot slip loss ``L_slip`` (doc §15). Positive; use negative weight."""
     asset: Articulation = env.scene[asset_cfg.name]
     contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
-    contact = _stance_contact(contact_sensor, sensor_cfg.body_ids, force_threshold).float()
+    data = contact_sensor.data
+    forces = getattr(data, "support_forces_w", data.net_forces_w)
+    contact = (forces[:, sensor_cfg.body_ids].norm(dim=-1) > force_threshold).float()
     vel_xy = sanitize_nonfinite(
         asset.data.body_lin_vel_w[:, asset_cfg.body_ids, :2], nan=0.0, posinf=1000.0, neginf=-1000.0
     )

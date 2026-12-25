@@ -238,12 +238,12 @@ def test_resume_validates_checkpoint_mode_quota_and_early_termination(tmp_path):
 
     path = tmp_path / "batch_0000.csv"
     specs = [dict(episode_id="a"), dict(episode_id="b")]
-    metadata = dict(checkpoint_sha256="first", evaluation_horizon_mode="scheduled_window")
+    metadata = dict(checkpoint_sha256="first", evaluation_horizon_mode="scheduled_window", value_ref=None)
     rows = [dict(spec, **metadata, executed_step_quota=300, steps=300, hard_fail=0) for spec in specs]
     rows[1].update(steps=5, hard_fail=1)
     write_rows(path, rows)
     assert len(read_batch(path, specs, [300, 300], metadata)) == 2
-    for change in (dict(checkpoint_sha256="second"), dict(evaluation_horizon_mode="full_motion_clip")):
+    for change in (dict(checkpoint_sha256="second"), dict(evaluation_horizon_mode="full_motion_clip"), dict(value_ref=0.01)):
         with pytest.raises(ValueError):
             read_batch(path, specs, [300, 300], metadata | change)
     with pytest.raises(ValueError):
